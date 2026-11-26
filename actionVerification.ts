@@ -1,0 +1,521 @@
+import type { ActionOutcomeTag, ActionReceipt } from './src/types/browser.ts';
+
+export function isGenericSearchHost(host: string): boolean {
+  if (!host) return false;
+  return /^(?:(?:www|search|maps)\.)?(?:google\.[a-z.]+|bing\.com|duckduckgo\.com|yahoo\.com|search\.yahoo\.com|baidu\.com|ecosia\.org|startpage\.com|kagi\.com|search\.brave\.com|brave\.com|yandex\.[a-z]+)$/i.test(
+    host
+  );
+}
+
+const WORKSPACE_SHORTCUT_HOSTS = new Set([
+  'docs.new',
+  'sheets.new',
+  'sheet.new',
+  'slides.new',
+  'slide.new',
+  'forms.new',
+  'form.new',
+  'meet.new',
+  'cal.new',
+  'keep.new',
+  'notes.new',
+  'site.new',
+  'sites.new',
+  'repo.new',
+  'gist.new',
+]);
+
+const TRACKING_QUERY_PARAMS = new Set([
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_term',
+  'utm_content',
+  'fbclid',
+  'gclid',
+  'mc_cid',
+  'mc_eid',
+  'srsltid',
+  '_ga',
+]);
+
+export function normalizeUrlForProvenance(rawUrl: string, stripTracking: boolean = false): string | null {
+  const s = String(rawUrl || '').trim();
+  if (!s || !/^https?:\/\//i.test(s)) return null;
+  try {
+    const u = new URL(s);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const port = u.port ? `:${u.port}` : '';
+    let pathname = u.pathname || '/';
+    if (pathname.length > 1 && pathname.endsWith('/')) pathname = pathname.slice(0, -1);
+    let search = u.search || '';
+    if (stripTracking && search) {
+      const sp = new URLSearchParams(search);
+      for (const k of Array.from(sp.keys())) {
+        if (TRACKING_QUERY_PARAMS.has(k.toLowerCase())) sp.delete(k);
+      }
+      const next = sp.toString();
+      search = next ? `?${next}` : '';
+    }
+    return `${u.protocol}//${host}${port}${pathname}${search}`;
+  } catch {
+    return null;
+  }
+}
+
+export function extractUrlsFromText(text: string): string[] {
+  if (!text) return [];
+  const matches = String(text).match(/https?:\/\/[^\s"'<>)\]]+/gi);
+  return matches ? matches.map((m) => m.replace(/[.,;:!?]+$/, '')) : [];
+}
+
+export function validateNavigationUrlProvenance(
+  rawInputUrl: string,
+  context: {
+    observedUrls?: string[];
+    preState?: any;
+    agentMemory?: any;
+    userPrompt?: string;
+    history?: any[];
+  }
+): { allowed: boolean; reason?: string; suggestedRoot?: string } {
+  const raw = String(rawInputUrl || '').trim();
+  if (!raw) return { allowed: false, reason: 'Empty URL.' };
+
+  // Link refs (#L1 / el-X) are resolved cleanly by browserManager
+  if (/^#?(?:L|el-)\d+$/i.test(raw)) return { allowed: true };
+
+  // Block dangerous/unsupported schemes explicitly
+  if (/^(?:javascript|data|vbscript|file):/i.test(raw)) {
+    return { allowed: false, reason: `Blocked unsupported URL scheme in "${raw}".` };
+  }
+
+  // Plain search queries (no dot or contains whitespace without protocol) are allowed
+  if (!/^https?:\/\//i.test(raw) && (!raw.includes('.') || /\s/.test(raw))) {
+    return { allowed: true };
+  }
+
+  const candidateUrl = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidateUrl);
+  } catch {
+    return { allowed: false, reason: `Malformed URL "${raw}".` };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { allowed: false, reason: `Blocked non-HTTP(S) URL scheme "${parsed.protocol}".` };
+  }
+
+  const cleanHost = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  if (isGenericSearchHost(cleanHost) || WORKSPACE_SHORTCUT_HOSTS.has(cleanHost)) {
+    return { allowed: true };
+  }
+
+  const isCleanRoot =
+    (parsed.pathname === '/' || parsed.pathname === '') &&
+    !parsed.search &&
+    (!parsed.hash || parsed.hash === '#');
+  if (isCleanRoot) {
+    return { allowed: true };
+  }
+
+  // Build set of trusted URLs actually observed during this session or explicitly given by user
+  const trustedExact = new Set<string>();
+  const trustedNoTrack = new Set<string>();
+  const addTrusted = (u: string) => {
+    const n1 = normalizeUrlForProvenance(u, false);
+    const n2 = normalizeUrlForProvenance(u, true);
+    if (n1) trustedExact.add(n1);
+    if (n2) trustedNoTrack.add(n2);
+  };
+
+  if (Array.isArray(context.observedUrls)) {
+    for (const u of context.observedUrls) addTrusted(u);
+  }
+  if (context.preState) {
+    if (context.preState.url) addTrusted(context.preState.url);
+    if (Array.isArray(context.preState.tabs)) {
+      for (const t of context.preState.tabs) {
+        if (t?.url) addTrusted(t.url);
+      }
+    }
+    if (context.preState.elementLinks && typeof context.preState.elementLinks === 'object') {
+      for (const v of Object.values(context.preState.elementLinks)) {
+        if (typeof v === 'string') addTrusted(v);
+      }
+    }
+    if (context.preState.pageText) {
+      for (const u of extractUrlsFromText(context.preState.pageText)) addTrusted(u);
+    }
+  }
+  if (context.agentMemory) {
+    const memJson = JSON.stringify(context.agentMemory);
+    for (const u of extractUrlsFromText(memJson)) addTrusted(u);
+  }
+  if (context.userPrompt) {
+    for (const u of extractUrlsFromText(context.userPrompt)) addTrusted(u);
+  }
+  if (Array.isArray(context.history)) {
+    for (const h of context.history) {
+      if (h?.role === 'user' && h?.text) {
+        for (const u of extractUrlsFromText(h.text)) addTrusted(u);
+      }
+    }
+  }
+
+  const candExact = normalizeUrlForProvenance(candidateUrl, false);
+  const candNoTrack = normalizeUrlForProvenance(candidateUrl, true);
+  if ((candExact && trustedExact.has(candExact)) || (candNoTrack && trustedNoTrack.has(candNoTrack))) {
+    return { allowed: true };
+  }
+
+  const rootUrl = `${parsed.protocol}//${parsed.host}/`;
+  return {
+    allowed: false,
+    suggestedRoot: rootUrl,
+    reason: `Blocked unverified deep URL "${raw}" (never observed in browser links, tabs, memory, or user prompt). Do NOT guess site paths or query params from memory — URLs change constantly. Navigate to the homepage root "${rootUrl}" or run a search query via navigate, then use the real UI/links.`,
+  };
+}
+
+export interface ParsedAxtNode {
+  id: string;
+  role: string;
+  name: string;
+  value: string;
+  extras: string;
+  rawLine: string;
+}
+
+export function parseAxtSnapshot(tree: string): {
+  nodes: ParsedAxtNode[];
+  byId: Map<string, ParsedAxtNode>;
+  options: ParsedAxtNode[];
+  expandedComboboxes: ParsedAxtNode[];
+  focusedNodes: ParsedAxtNode[];
+} {
+  const nodes: ParsedAxtNode[] = [];
+  const byId = new Map<string, ParsedAxtNode>();
+  const options: ParsedAxtNode[] = [];
+  const expandedComboboxes: ParsedAxtNode[] = [];
+  const focusedNodes: ParsedAxtNode[] = [];
+
+  for (const line of String(tree || '').split('\n')) {
+    const m = line.match(/^\s*-\s*\[(el-\d+)\]\s+([a-z0-9_-]+)\s+"([^"]*)"(.*)$/i);
+    if (!m) continue;
+    const id = m[1].toLowerCase();
+    const role = m[2].toLowerCase();
+    const name = m[3];
+    const tail = m[4] || '';
+    const valMatch = tail.match(/\(value:\s*"([^"]*)"\)/i);
+    const extMatch = tail.match(/\[(.+)\]\s*(?:@\s*\(|$)/);
+    const value = valMatch ? valMatch[1] : '';
+    const extras = extMatch ? extMatch[1] : '';
+    const node: ParsedAxtNode = { id, role, name, value, extras, rawLine: line.trim() };
+    nodes.push(node);
+    byId.set(id, node);
+    if (role === 'option' || role === 'menuitem') options.push(node);
+    if (role === 'combobox' && /expanded:\s*true/i.test(extras)) expandedComboboxes.push(node);
+    if (/focused:\s*true/i.test(extras)) focusedNodes.push(node);
+  }
+
+  return { nodes, byId, options, expandedComboboxes, focusedNodes };
+}
+
+function findCorrespondingPostNode(
+  preNode: ParsedAxtNode | undefined,
+  postSnap: ReturnType<typeof parseAxtSnapshot>
+): ParsedAxtNode | undefined {
+  if (!preNode) return undefined;
+  const bySameId = postSnap.byId.get(preNode.id);
+  if (bySameId && bySameId.role === preNode.role && bySameId.name === preNode.name) {
+    return bySameId;
+  }
+  const bySig = postSnap.nodes.find((n) => n.role === preNode.role && n.name === preNode.name);
+  if (bySig) return bySig;
+  if (bySameId && bySameId.role === preNode.role) return bySameId;
+  return undefined;
+}
+
+export function isHttpOrNotFoundErrorState(postState: any): string | null {
+  const status = Number(postState?.lastNavigationHttpStatus || 0);
+  if (status >= 400) {
+    return `HTTP ${status} returned by page`;
+  }
+  const title = String(postState?.title || '').trim();
+  const textHead = String(postState?.pageText || '').slice(0, 500);
+  const elCount = Number(postState?.elementCount || 0);
+  if (
+    (/\b(404|page not found|cannot be found|403 forbidden|access denied|site can't be reached)\b/i.test(title) ||
+      (/^(?:error\s*)?404\b/i.test(textHead) && elCount < 15))
+  ) {
+    return `Error/Not-Found page detected ("${title || textHead.slice(0, 60)}")`;
+  }
+  return null;
+}
+
+export function buildActionReceipt(
+  act: any,
+  preState: any,
+  execOutcome: { executionResult: any; updatedBrowserState: any; failed: boolean; errorMessage?: string }
+): ActionReceipt {
+  const type = String(act?.type || '').toLowerCase();
+  const postState = execOutcome.updatedBrowserState || preState;
+  const preUrl = String(preState?.url || '');
+  const postUrl = String(postState?.url || '');
+  const urlChanged = Boolean(postUrl && postUrl !== preUrl);
+  const tabChanged = String(postState?.activeTabId || '') !== String(preState?.activeTabId || '');
+  const preTree = String(preState?.accessibilityTree || '');
+  const postTree = String(postState?.accessibilityTree || '');
+  const preSnap = parseAxtSnapshot(preTree);
+  const postSnap = parseAxtSnapshot(postTree);
+  const res = execOutcome.executionResult || {};
+
+  if (execOutcome.failed) {
+    return {
+      tag: 'FAILED',
+      summary: String(execOutcome.errorMessage || res.message || 'Action failed').slice(0, 220),
+    };
+  }
+
+  if (type === 'navigate' || type === 'open_tab' || type === 'go_back' || urlChanged || tabChanged) {
+    const httpErr = isHttpOrNotFoundErrorState(postState);
+    if (httpErr) {
+      return {
+        tag: 'FAILED',
+        summary: `Navigation landed on ${httpErr} (${postUrl.slice(0, 120)}). Record in failed_routes or go_back / use site homepage search.`,
+      };
+    }
+    return {
+      tag: 'NAVIGATED',
+      summary: `${tabChanged ? 'Switched/opened tab' : 'Loaded'} "${String(postState?.title || '').slice(0, 60)}" (${postUrl.slice(0, 110)})`,
+    };
+  }
+
+  const targetIdNorm = typeof act?.target === 'string' ? act.target.trim().toLowerCase() : '';
+  const preTargetNode = targetIdNorm ? preSnap.byId.get(targetIdNorm) : preSnap.focusedNodes[0];
+  const postTargetNode = findCorrespondingPostNode(preTargetNode, postSnap) || postSnap.focusedNodes[0];
+
+  if (type === 'type') {
+    const typedText = String(act?.value ?? '').trim();
+    const targetLabel = preTargetNode
+      ? `${preTargetNode.role} "${preTargetNode.name}"`
+      : preState?.focusedElement?.name || preState?.focusedElement?.placeholder || 'focused field';
+    const beforeValue =
+      typeof res.beforeValue === 'string'
+        ? res.beforeValue
+        : preTargetNode?.value || preState?.focusedElement?.value || '';
+    const afterValue =
+      typeof res.afterValue === 'string'
+        ? res.afterValue
+        : postTargetNode?.value ?? postState?.focusedElement?.value ?? '';
+
+    if (res.reverted) {
+      return {
+        tag: 'REVERTED_OR_UNCHANGED',
+        targetLabel,
+        beforeValue,
+        afterValue,
+        summary: `Typed "${typedText}" into ${targetLabel}, but after pressing Enter the field reverted to "${afterValue || '(empty)'}". Retry with submit=false and click a dropdown option instead.`,
+      };
+    }
+
+    const isSearchboxTarget =
+      preTargetNode?.role === 'searchbox' ||
+      postTargetNode?.role === 'searchbox' ||
+      Boolean(res.isSearchbox);
+    const newPopupOptions = postSnap.options.length > preSnap.options.length;
+    const isComboboxPopupOpen =
+      !isSearchboxTarget &&
+      (Boolean(res.popupOpen) ||
+        postSnap.expandedComboboxes.length > 0 ||
+        (postSnap.options.length > 0 && (preTargetNode?.role === 'combobox' || newPopupOptions)));
+
+    if (isComboboxPopupOpen && !act?.submit && typedText.length > 0 && !typedText.includes('\t') && !typedText.includes('\n')) {
+      const sampleOpts = postSnap.options
+        .slice(0, 4)
+        .map((o) => `[${o.id}] "${o.name}"`)
+        .join(', ');
+      return {
+        tag: 'POPUP_OPENED_UNCONFIRMED',
+        targetLabel,
+        beforeValue,
+        afterValue,
+        popupOptionsCount: postSnap.options.length,
+        summary: `Typed "${typedText}" into ${targetLabel} (shows "${afterValue || typedText}"); ${postSnap.options.length} dropdown option(s) appeared${sampleOpts ? ` (${sampleOpts})` : ''}. NOT committed yet — click a matching [el-X] option before leaving this field!`,
+      };
+    }
+
+    if (isSearchboxTarget && !act?.submit && typedText.length > 0) {
+      return {
+        tag: 'CONFIRMED_UPDATE',
+        targetLabel,
+        beforeValue,
+        afterValue,
+        summary: `Typed "${afterValue || typedText.slice(0, 60)}" into ${targetLabel} — submit the search now (press_key "Enter", click Search button, or type with submit=true).`,
+      };
+    }
+
+    if (
+      typedText.length > 0 &&
+      !typedText.includes('\t') &&
+      !typedText.includes('\n') &&
+      typeof afterValue === 'string' &&
+      afterValue.length > 0 &&
+      !afterValue.toLowerCase().includes(typedText.toLowerCase()) &&
+      afterValue === beforeValue
+    ) {
+      return {
+        tag: 'REVERTED_OR_UNCHANGED',
+        targetLabel,
+        beforeValue,
+        afterValue,
+        summary: `Typed "${typedText}" into ${targetLabel}, but field value stayed "${afterValue}" instead of updating.`,
+      };
+    }
+
+    return {
+      tag: 'CONFIRMED_UPDATE',
+      targetLabel,
+      beforeValue,
+      afterValue,
+      summary: `Updated ${targetLabel}: "${beforeValue || '(empty)'}" -> "${afterValue || typedText.slice(0, 60)}"`,
+    };
+  }
+
+  if (type === 'press_key') {
+    const keyName = String(act?.key || '');
+    const beforeValue = typeof res.beforeValue === 'string' ? res.beforeValue : preState?.focusedElement?.value || '';
+    const afterValue = typeof res.afterValue === 'string' ? res.afterValue : postState?.focusedElement?.value || '';
+    const preFocused = preSnap.focusedNodes[0];
+    const postFocusedSame = findCorrespondingPostNode(preFocused, postSnap);
+    const preFocusedVal = preFocused?.value || beforeValue;
+    const postFocusedVal = postFocusedSame?.value ?? afterValue;
+
+    const popupCollapsedWithoutCommit =
+      /^(Enter|Tab|Return)$/i.test(keyName) &&
+      preSnap.options.length > 0 &&
+      postSnap.options.length === 0 &&
+      preFocusedVal &&
+      postFocusedVal !== preFocusedVal;
+
+    if (res.reverted || popupCollapsedWithoutCommit) {
+      return {
+        tag: 'REVERTED_OR_UNCHANGED',
+        beforeValue: preFocusedVal,
+        afterValue: postFocusedVal,
+        summary: `Pressed "${keyName}" while dropdown had no committed selection — popup closed and field reverted ("${preFocusedVal}" -> "${postFocusedVal || '(empty)'}"). Re-type with submit=false and click an [el-X] option instead!`,
+      };
+    }
+
+    if (postTree === preTree && preFocusedVal === postFocusedVal && String(postState?.pageText || '') === String(preState?.pageText || '')) {
+      return {
+        tag: 'NO_EFFECT',
+        summary: `Pressed "${keyName}" but DOM, focus value, and page content remained unchanged.`,
+      };
+    }
+
+    return {
+      tag: 'CONFIRMED_UPDATE',
+      beforeValue: preFocusedVal,
+      afterValue: postFocusedVal,
+      summary:
+        preFocusedVal !== postFocusedVal
+          ? `Pressed "${keyName}" (field "${preFocusedVal || '(empty)'}" -> "${postFocusedVal || '(empty)'}")`
+          : `Pressed "${keyName}" and page/DOM updated`,
+    };
+  }
+
+  if (type === 'click' || type === 'click_visual' || type === 'click_at' || type === 'select_option' || type === 'double_click') {
+    if (preTargetNode && (preTargetNode.role === 'option' || preTargetNode.role === 'menuitem')) {
+      const optTokens = preTargetNode.name
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 3);
+      const anyControlUpdated = postSnap.nodes.some((pn) => {
+        if (pn.role === 'option' || pn.role === 'menuitem') return false;
+        const prevMatch = preSnap.byId.get(pn.id) || preSnap.nodes.find((o) => o.role === pn.role && o.name === pn.name);
+        const valChanged = Boolean(pn.value && pn.value !== (prevMatch?.value || ''));
+        const textChanged = Boolean(
+          pn.name &&
+          pn.name !== (prevMatch?.name || '') &&
+          optTokens.some((tok) => pn.name.toLowerCase().includes(tok))
+        );
+        return valChanged || textChanged;
+      });
+      const inputHoldMatched = postSnap.nodes.some((pn) => {
+        if (pn.role !== 'combobox' && pn.role !== 'textbox' && pn.role !== 'searchbox') return false;
+        const valLow = pn.value.toLowerCase();
+        return Boolean(valLow) && optTokens.some((tok) => valLow.includes(tok));
+      });
+      if (preSnap.options.length > 0 && postSnap.options.length === 0 && !anyControlUpdated && !inputHoldMatched) {
+        return {
+          tag: 'REVERTED_OR_UNCHANGED',
+          targetLabel: `${preTargetNode.role} "${preTargetNode.name}"`,
+          summary: `Clicked option "${preTargetNode.name}" and dropdown closed, but no field value updated to reflect "${preTargetNode.name}". Verify target field before moving on!`,
+        };
+      }
+      return {
+        tag: 'CONFIRMED_UPDATE',
+        targetLabel: `${preTargetNode.role} "${preTargetNode.name}"`,
+        summary: `Selected option "${preTargetNode.name}"${postSnap.options.length === 0 ? ' (dropdown committed)' : ''}.`,
+      };
+    }
+
+    if (type === 'select_option') {
+      const afterVal = postTargetNode?.value || String(act?.value ?? act?.text ?? '');
+      return {
+        tag: 'CONFIRMED_UPDATE',
+        targetLabel: preTargetNode ? `${preTargetNode.role} "${preTargetNode.name}"` : targetIdNorm,
+        beforeValue: preTargetNode?.value || '',
+        afterValue: afterVal,
+        summary: `Selected "${afterVal}" in ${preTargetNode ? `${preTargetNode.role} "${preTargetNode.name}"` : targetIdNorm}.`,
+      };
+    }
+
+    if (postTree === preTree && String(postState?.pageText || '') === String(preState?.pageText || '') && !res.changed) {
+      return {
+        tag: 'NO_EFFECT',
+        summary: `${type}${preTargetNode ? ` on ${preTargetNode.role} "${preTargetNode.name}"` : ''} left DOM and page text unchanged.`,
+      };
+    }
+
+    const clickedDesc = preTargetNode
+      ? `${preTargetNode.role} "${preTargetNode.name}"`
+      : act?.text
+        ? `"${String(act.text).slice(0, 50)}"`
+        : typeof act?.x === 'number' && typeof act?.y === 'number'
+          ? `(${Math.round(act.x)}, ${Math.round(act.y)})`
+          : targetIdNorm || 'control';
+    return {
+      tag: 'CONFIRMED_UPDATE',
+      targetLabel: clickedDesc,
+      summary: `${type === 'double_click' ? 'Double-clicked' : 'Clicked'} ${clickedDesc} -> DOM updated (${postSnap.options.length > preSnap.options.length ? `${postSnap.options.length} popup options opened` : `${postSnap.nodes.length} elements`})`,
+    };
+  }
+
+  if (type === 'drag_and_drop') {
+    const tag: ActionOutcomeTag = res.changed || res.isCanvasStroke ? 'CONFIRMED_UPDATE' : 'NO_EFFECT';
+    return {
+      tag,
+      summary: String(res.message || (tag === 'CONFIRMED_UPDATE' ? 'Drag completed with visual/DOM change' : 'Drag produced no detected change')).slice(0, 200),
+    };
+  }
+
+  if (type === 'scroll' || type === 'scroll_to_text') {
+    const moved = type === 'scroll_to_text' ? res.moved !== false : Boolean(postState?.lastScrollResult?.moved);
+    const treeChanged = postTree !== preTree || String(postState?.pageText || '') !== String(preState?.pageText || '');
+    return {
+      tag: moved && treeChanged ? 'EXECUTED' : 'NO_EFFECT',
+      summary:
+        moved && treeChanged
+          ? `${type} revealed updated viewport content`
+          : `${type} completed with no new controls/content`,
+    };
+  }
+
+  return {
+    tag: 'EXECUTED',
+    summary: String(res.message || act?.summary || `${type} executed`).slice(0, 180),
+  };
+}

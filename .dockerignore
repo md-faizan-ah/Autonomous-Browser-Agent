@@ -1,0 +1,11 @@
+node_modules
+dist
+build
+.git
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+.aistudio
+.chrome-profile

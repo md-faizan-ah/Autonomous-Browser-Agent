@@ -1,11 +1,145 @@
-<div align="center">
+# Browser Agent
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+An autonomous AI browser agent that operates a real web browser from live DOM Accessibility Trees, structured page digests, and on-demand viewport screenshots. It drives clicks, typing, dropdown selection, nested scrolling, drag-and-drop/canvas paths, and multi-tab navigation in a verified closed loop—while letting you click, type, or pause for manual handoff inside the viewport at any time.
 
-  <h1>Built with AI Studio</h2>
+Supports two execution targets in one workspace:
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- **Stealth Chromium (`chromiumManager.ts`)**: Persistent Patchright Chromium context with native stealth, dynamic egress-IP timezone sync, and toggleable proxy tunneling.
+- **Local Firefox Bridge (`firefox-extension/` + `extensionManager.ts`)**: Long-polling extension bridge + sidebar UI so the agent can act inside your existing desktop Firefox tabs and authenticated sessions.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+---
 
-</div>
+## Model & Inference Support
+
+The agent connects to **any OpenAI-compatible chat completions endpoint** via `llmProvider.ts` (including vLLM, SGLang, OpenRouter, Groq, Fireworks, Ollama, or Gemini's OpenAI-compatible endpoint).
+
+- **Primary Brain Model**: Handles planning, DOM element selection, memory updates, and tool execution with SSE token streaming and adaptive JSON recovery retries.
+- **Optional VLM Fallback**: If your primary LLM is text-only (`supportsVision: false`), screenshot turns (`request_screenshot`, coordinate/visual fallbacks, canvas checks, or error recovery) automatically route to a separate vision model (`VISION_LLM_*` or configured in the **Model** UI).
+- **Live Configuration**: Configure base URL, model ID, reasoning mode (`off` / `low` / `on` across `auto` / `openai` / `openrouter` / `vllm` formats), vision fallback, temperature, max tokens, and timeouts directly from the top-bar **Model** modal (persisted to `.llm-config.json`, while API keys stay strictly in server environment variables).
+
+---
+
+## Quick Start
+
+### Option A: Docker (Recommended)
+
+Runs Node 22 + Patchright Chromium + Linux browser libraries with a persistent `.chrome-profile` volume:
+
+```bash
+cp .env.example .env
+# Set your endpoint/API key env vars in .env
+docker compose up --build
+```
+
+Open `http://localhost:3000`.
+
+### Option B: Local Node.js
+
+Requires **Node.js 20+** and **npm**:
+
+```bash
+npm install
+# On Linux, if Chromium system libs are missing:
+npx patchright install-deps chromium
+```
+
+Configure environment variables in `.env`:
+
+```env
+CUSTOM_LLM_BASE_URL="https://openrouter.ai/api/v1"
+CUSTOM_LLM_MODEL="your-model-id"
+CUSTOM_LLM_API_KEY="your-api-key"
+CUSTOM_LLM_SUPPORTS_VISION="false"
+
+# Optional separate VLM for screenshot turns when primary model is text-only
+VISION_LLM_ENABLED="true"
+VISION_LLM_BASE_URL="https://openrouter.ai/api/v1"
+VISION_LLM_MODEL="your-vision-model-id"
+VISION_LLM_API_KEY="your-vision-api-key"
+
+# Fallback if using Google's OpenAI-compatible endpoint directly
+GEMINI_API_KEY="your-gemini-api-key"
+```
+
+Start the server (Express API + Vite frontend on port `3000`):
+
+```bash
+npm run dev
+```
+
+Or build and run in production mode:
+
+```bash
+npm run build
+npm run start
+```
+
+---
+
+## Optional: Residential Proxy & Local Firefox
+
+### Proxy Tunneling (`gost` + Pinggy / `bore`)
+Use the **Proxy** modal in the top bar (`/api/proxy/*`) to route Chromium through a residential IP:
+
+1. Start an authenticated HTTP proxy locally (`http://`, as Chromium does not support user/pass auth on `socks5://`):
+   ```bash
+   gost -L "http://myuser:mypass@127.0.0.1:8080"
+   ```
+2. Expose it over SSH port `443`:
+   ```bash
+   ssh -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 0:127.0.0.1:8080 tcp@a.pinggy.io
+   ```
+3. Paste the `http://...` host/port + credentials into **Proxy**, enable it, and click **Check IP**. Chromium automatically syncs its browser timezone to the active egress IP.
+
+### Local Firefox Extension
+1. Click **Extension** in the top bar and download `firefox-agent-bridge.zip` (pre-configured with your active server origin).
+2. Open `about:debugging#/runtime/this-firefox` in Firefox, click **Load Temporary Add-on...**, and select the `.zip` (or extracted `manifest.json`).
+3. Open the extension sidebar and switch the target toggle to **Local Firefox**.
+
+---
+
+## Architecture
+
+```text
++-----------------------+      POST /api/agent/step (SSE)      +------------------------------+
+|  React Workspace      | -----------------------------------> |  Express Server (server.ts)  |
+|  - Live Viewport      |                                      |                              |
+|  - Agent Chat         | <----------------------------------- |  1. Capture compact state    |
+|  - Payload Inspector  |   Tokens, receipt, state & memory    |     (AXT, scroll panes, shot)|
++-----------------------+                                      |  2. Prompt + LLM Gateway     |
+                                                               |     (llmProvider.ts + VLM)   |
++-----------------------+   long-poll /api/extension/poll      |  3. Execute on target engine |
+|  Firefox Extension    | <----------------------------------> |     (Chromium / Firefox)     |
+|  (firefox-extension/) |                                      |  4. Verify & tag outcome     |
++-----------------------+                                      |     (actionVerification.ts)  |
+                                                               +------------------------------+
+```
+
+### Core Modules
+
+| File | Responsibility |
+| --- | --- |
+| `server.ts` | Express API, `/api/agent/step` SSE loop, prompt construction, loop/stagnation guards, proxy/LLM/extension routes |
+| `chromiumManager.ts` | Stealth Patchright Chromium engine, dual-epoch DOM caching, viewport-pruned AXT extraction, nested scroll/input/drag execution |
+| `actionVerification.ts` | Post-action verification receipts (`CONFIRMED_UPDATE`, `POPUP_OPENED_UNCONFIRMED`, `REVERTED_OR_UNCHANGED`, etc.) & URL provenance checks |
+| `llmProvider.ts` | Unified OpenAI-compatible client, SSE streaming, reasoning-format handling, VLM fallback routing, adaptive JSON retries |
+| `extensionManager.ts` & `firefox-extension/` | Long-polling command bridge and sidebar integration for desktop Firefox |
+| `src/` | Monochrome workspace UI with interactive viewport, chat controls, Model/Proxy/Extension modals, and Payload Inspector |
+
+---
+
+## Key Reliability Systems
+
+### 1. Low-Latency DOM Extraction & Caching
+- **Dual-Epoch `MutationObserver`**: Separates minor UI noise (`__aiDomEpoch`, including lazy `<img>`/`<svg>`/non-widget CSS churn) from structural/control updates (`__aiMajorDomEpoch`) so `getState` reuses cached snapshots in ~10–50ms without missing modals, inputs, or focus changes.
+- **Viewport-Pruned Traversal**: Skips redundant layout reads on offscreen text nodes and deep subtrees, filters noisy ad/tracker iframes, and uses navigation/settle detection to avoid stalling or double-clicking on `<a href>` transitions.
+
+### 2. Action Verification & Anti-Hallucination Guards
+- **Verified Action Receipts**: Every action diffs pre/post Accessibility Tree snapshots and field values. Unconfirmed combobox inputs are flagged as `POPUP_OPENED_UNCONFIRMED` (prompting explicit option selection instead of blindly pressing Enter), and silent dropdown reverts are flagged as `REVERTED_OR_UNCHANGED`.
+- **URL Provenance Check**: Blocks guessed deep paths or query strings never observed in browser links, open tabs, memory, or the user prompt—forcing real search or UI navigation instead.
+- **Bounded Working Memory**: Tracks structured `facts`, `candidates`, `working_notes`, and auto-captured `failed_routes` (403/404, CAPTCHAs, dead domains, stalled loops) across turns.
+
+### 3. Heavy UI & Spatial Controls
+- **Nested Scrollable Panes**: Detects and targets independent scrollable containers (sidebars, modals, split tables, iframes) alongside document scrolling and `scroll_to_text`.
+- **Coordinate & Path Actions**: Supports `click_visual`, `click_at`, `select_option`, `hover`, `right_click`, `double_click`, and multi-point `drag_and_drop` paths for canvases and drawing apps.
+- **Native Stealth**: Uses Patchright's C++/CDP-level stealth with full Chromium (`channel: 'chromium'`), host-consistent `User-Agent`/WebGL, and automatic egress-IP timezone synchronization.
