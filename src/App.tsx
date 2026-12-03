@@ -84,6 +84,11 @@ export default function App() {
   const isLoadingBrowserRef = useRef(isLoadingBrowser);
   isLoadingBrowserRef.current = isLoadingBrowser;
 
+  const activeTargetRef = useRef(activeTarget);
+  activeTargetRef.current = activeTarget;
+
+  const isScreencastConnectedRef = useRef<boolean>(false);
+
   // Fetch real Chromium or Firefox browser state from server
   const fetchBrowserState = async () => {
     try {
@@ -167,7 +172,7 @@ export default function App() {
         }
       })
       .catch(() => {});
-    // Poll state periodically only when truly idle so user sees updates without racing autonomous steps
+    // Poll state periodically only in extension mode or when live screencast WS isn't connected
     const interval = setInterval(() => {
       if (
         !isProcessingRef.current &&
@@ -175,10 +180,12 @@ export default function App() {
         taskStatusRef.current !== 'processing' &&
         !autoStepTimeoutRef.current
       ) {
-        fetchBrowserState();
+        if (!isScreencastConnectedRef.current || activeTargetRef.current === 'extension') {
+          fetchBrowserState();
+        }
         fetchExtensionStatus();
       }
-    }, 2500);
+    }, 3500);
     return () => clearInterval(interval);
   }, []);
 
@@ -186,14 +193,27 @@ export default function App() {
   const handleBrowserAction = async (action: string, params: Record<string, any> = {}) => {
     setIsLoadingBrowser(true);
     try {
+      const skipScreenshot =
+        activeTargetRef.current !== 'extension' &&
+        isScreencastConnectedRef.current &&
+        ['navigate', 'open_tab', 'switch_tab', 'close_tab', 'go_back', 'go_forward'].includes(action);
       const res = await fetch('/api/firefox/action', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, ...params }),
+        body: JSON.stringify({ action, ...params, ...(skipScreenshot ? { skipScreenshot: true } : {}) }),
       });
       const data = await res.json();
       if (data.state) {
-        setRealBrowserState(data.state);
+        setRealBrowserState((prev) => {
+          const sameView =
+            prev &&
+            prev.activeTabId === data.state.activeTabId &&
+            prev.url === data.state.url;
+          return {
+            ...data.state,
+            screenshotBase64: data.state.screenshotBase64 || (sameView ? prev?.screenshotBase64 || '' : ''),
+          };
+        });
       } else {
         await fetchBrowserState();
       }
@@ -204,7 +224,33 @@ export default function App() {
     }
   };
 
+  const handleScreencastMeta = (meta: { url: string; title: string; activeTabId: string; tabs: any[] }) => {
+    setRealBrowserState((prev) =>
+      prev
+        ? {
+            ...prev,
+            url: meta.url || prev.url,
+            title: meta.title || prev.title,
+            activeTabId: meta.activeTabId || prev.activeTabId,
+            tabs: meta.tabs && meta.tabs.length > 0 ? meta.tabs : prev.tabs,
+            screenshotBase64:
+              meta.activeTabId && meta.activeTabId !== prev.activeTabId ? '' : prev.screenshotBase64,
+          }
+        : {
+            activeTabId: meta.activeTabId || 'tab-1',
+            tabs: meta.tabs || [],
+            url: meta.url || '',
+            title: meta.title || '',
+            screenshotBase64: '',
+            accessibilityTree: '',
+            elementCount: 0,
+          }
+    );
+  };
+
   const handleNavigate = (url: string) => handleBrowserAction('navigate', { url });
+  const handleGoBack = () => handleBrowserAction('go_back');
+  const handleGoForward = () => handleBrowserAction('go_forward');
   const handleOpenTab = (url?: string) => handleBrowserAction('open_tab', { url: url || 'https://www.google.com' });
   const handleSwitchTab = (tabId: string) => handleBrowserAction('switch_tab', { tab_id: tabId });
   const handleCloseTab = (tabId: string) => handleBrowserAction('close_tab', { tab_id: tabId });
@@ -428,13 +474,17 @@ export default function App() {
       }
       if (data.action) setLastAction(data.action);
 
-      // Update real Chromium browser state if returned (keep last preview frame until async refresh lands)
+      // Update real Chromium browser state if returned (skip redundant preview pull while live WS screencast is active)
       if (data.browserState) {
         setRealBrowserState((prev) => ({
           ...data.browserState,
           screenshotBase64: data.browserState.screenshotBase64 || prev?.screenshotBase64 || '',
         }));
-        if (data.isChromium && !data.browserState.screenshotBase64) {
+        if (
+          data.isChromium &&
+          !data.browserState.screenshotBase64 &&
+          (!isScreencastConnectedRef.current || activeTargetRef.current === 'extension')
+        ) {
           const isContinuing =
             !cancelRequestedRef.current &&
             data.action?.type !== 'finish' &&
@@ -444,7 +494,7 @@ export default function App() {
             refreshPreviewScreenshot();
           }, isContinuing ? 260 : 0);
         }
-      } else {
+      } else if (!isScreencastConnectedRef.current || activeTargetRef.current === 'extension') {
         fetchBrowserState();
       }
 
@@ -797,6 +847,8 @@ export default function App() {
             realBrowserState={realBrowserState}
             isLoadingBrowser={isLoadingBrowser}
             onNavigate={handleNavigate}
+            onGoBack={handleGoBack}
+            onGoForward={handleGoForward}
             onOpenTab={handleOpenTab}
             onSwitchTab={handleSwitchTab}
             onCloseTab={handleCloseTab}
@@ -806,6 +858,10 @@ export default function App() {
             onKeyboardType={handleKeyboardType}
             onKeyboardPress={handleKeyboardPress}
             onClearInput={handleClearInput}
+            onScreencastMeta={handleScreencastMeta}
+            onWsConnectionChange={(connected) => {
+              isScreencastConnectedRef.current = connected;
+            }}
             lastAction={lastAction}
             activeTarget={activeTarget}
             isExtensionConnected={isExtensionConnected}

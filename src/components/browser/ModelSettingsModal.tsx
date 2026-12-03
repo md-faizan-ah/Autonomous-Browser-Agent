@@ -31,6 +31,15 @@ const DEFAULT_CONFIG: LlmPublicConfig = {
 function normalizeLlmConfig(raw?: LlmPublicConfig | null): LlmPublicConfig {
   if (!raw) return DEFAULT_CONFIG;
   const supportsReasoning = Boolean(raw.custom?.supportsReasoning);
+  const rawMode = String(raw.custom?.reasoningMode || '').toLowerCase();
+  const mappedMode: LlmPublicConfig['custom']['reasoningMode'] =
+    rawMode === 'on' || rawMode === 'high'
+      ? 'high'
+      : rawMode === 'medium'
+        ? 'medium'
+        : rawMode === 'low'
+          ? 'low'
+          : 'low';
   const visionModel = String(raw.custom?.visionModel || '');
   const visionFallbackEnabled =
     typeof raw.custom?.visionFallbackEnabled === 'boolean'
@@ -48,7 +57,7 @@ function normalizeLlmConfig(raw?: LlmPublicConfig | null): LlmPublicConfig {
       visionBaseUrl: String(raw.custom?.visionBaseUrl || ''),
       visionModel,
       supportsReasoning,
-      reasoningMode: supportsReasoning ? raw.custom?.reasoningMode || 'low' : 'off',
+      reasoningMode: supportsReasoning ? mappedMode : 'off',
       reasoningParamFormat: raw.custom?.reasoningParamFormat || 'auto',
     },
   };
@@ -330,9 +339,9 @@ export const ModelSettingsModal: React.FC<Props> = ({
             <div className="pt-2.5 border-t border-white/[0.06] space-y-3">
               <div className="flex items-center justify-between">
                 <div>
-                  <div className="font-medium text-zinc-100">Model Supports Native Reasoning</div>
+                  <div className="font-medium text-zinc-100">Internal Model Reasoning (Thinking)</div>
                   <div className="text-[11px] text-zinc-400 mt-0.5">
-                    Enable only if your model supports native reasoning/thinking tokens. Off models keep JSON thought reasoning only.
+                    When OFF, sends disable parameters so hybrid models skip internal thinking tokens and use JSON thought only. When ON, choose Low / Medium / High effort.
                   </div>
                 </div>
                 <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-3">
@@ -365,10 +374,10 @@ export const ModelSettingsModal: React.FC<Props> = ({
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                        Reasoning Mode
+                        Reasoning Effort Budget
                       </label>
                       <div className="grid grid-cols-3 gap-1 bg-[#111113] p-0.5 rounded-lg border border-white/[0.08]">
-                        {(['off', 'low', 'on'] as const).map((mode) => (
+                        {(['low', 'medium', 'high'] as const).map((mode) => (
                           <button
                             key={mode}
                             type="button"
@@ -415,7 +424,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
                     </div>
                   </div>
                   <p className="text-[11px] text-zinc-500 leading-relaxed">
-                    Reasoning parameters are sent strictly as configured with no silent fallback retry if the selected model rejects them.
+                    Reasoning budget parameters are sent strictly as configured when enabled.
                   </p>
                 </div>
               )}

@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 
 export type LlmProviderType = 'custom';
-export type ReasoningMode = 'off' | 'low' | 'on';
+export type ReasoningMode = 'off' | 'low' | 'medium' | 'high';
 export type ReasoningParamFormat = 'auto' | 'openai' | 'openrouter' | 'vllm';
 
 export interface LlmStreamDelta {
@@ -157,7 +157,7 @@ function buildRetryFeedbackMessage(
     }
   } else if (err.category === 'INFERENCE_TRUNCATED_LENGTH') {
     reasons.push(
-      `your previous response hit finish_reason=${diag.finishReason || 'length'} before completing a valid JSON object`
+      `your previous response hit finish_reason=${diag.finishReason || 'length'} before completing a valid JSON object (keep "thought" under 25 words with zero repetition so "action" completes cleanly)`
     );
   } else if (err.category === 'INFERENCE_INVALID_JSON') {
     reasons.push(`your previous response failed JSON/schema validation (${diag.detail || err.message})`);
@@ -168,7 +168,7 @@ function buildRetryFeedbackMessage(
   return [
     `[RETRY ${retryIndex}/${maxRetries}] Your previous output failed because ${reasons.join('; ')}.`,
     'Respond NOW with ONLY a single complete, syntactically valid JSON object matching the required schema.',
-    'Keep internal reasoning concise inside "thought" (do NOT output <think> tags outside JSON, markdown code fences, or extra text).',
+    'Keep "thought" ultra-brief (1 short sentence, under 200 chars; NEVER repeat phrases or emit <think> tags outside JSON).',
     'Ensure "action" is a valid object with a non-empty "type" string.',
   ].join(' ');
 }
@@ -214,6 +214,12 @@ export function parseModelJsonResponse(
   const finishUpper = String(options?.finishReason || '').toUpperCase();
   const truncatedByLength = finishUpper === 'LENGTH' || finishUpper === 'MAX_TOKENS';
 
+  const snippetSource = cleaned || raw;
+  const formattedSnippet =
+    snippetSource.length > 440
+      ? `${snippetSource.slice(0, 220)} ... [TAIL]: ${snippetSource.slice(-220)}`
+      : snippetSource.slice(0, 260);
+
   const makeDiag = (detail: string): LlmErrorDiagnostics => ({
     provider: options?.provider || 'custom',
     model: options?.model || 'unknown',
@@ -231,7 +237,7 @@ export function parseModelJsonResponse(
     hadThinkTag,
     unclosedThinkTag,
     usedResponseFormat: options?.usedResponseFormat,
-    rawSnippet: (cleaned || raw).slice(0, 260),
+    rawSnippet: formattedSnippet,
     detail,
   });
 
@@ -681,11 +687,11 @@ class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       '### REQUIRED STRICT JSON OUTPUT FORMAT:',
       'Respond with ONLY a single valid JSON object (no markdown fences, no commentary outside JSON) containing:',
       nativeReasoningActive
-        ? '- thought (string, optional): native reasoning is enabled, so leave "" or 1 ultra-brief verification line here to avoid duplicate thinking'
-        : '- thought (string): concise 1-2 sentence reasoning before selecting the action',
-      '- visual_summary (string): 1-2 sentence summary of the current page state',
-      '- agent_text (string): clear short explanation for the user',
+        ? '- thought (string, optional): native reasoning is enabled, so leave "" or 1 ultra-brief verification line (<= 150 chars) to avoid duplicate thinking'
+        : '- thought (string): STRICTLY MAX 1-2 short sentences (<= 250 chars) before selecting the action — NEVER ramble or repeat sentences',
+      '- visual_summary (string): 1-2 short sentences digesting the current page state',
       '- action (object): { "type": string, "summary": string, plus action-specific fields: "target" ("el-X" for primary click/double_click/type/select_option/hover/right_click/drag_and_drop; OMIT target on type to type directly into currently focused cell/editor), "text" (visible label for secondary click_visual NEVER "el-X", OR query text for scroll_to_text), "x"/"y" (for double_click coords, secondary click_at, click_visual disambiguation, pane scroll, OR drag_and_drop end coords), "from_x"/"from_y" (drag_and_drop start coords on <canvas>/sliders), "path" (array of {x,y} waypoints for drawing continuous strokes/shapes on <canvas>), "value" (text for type — supports "\\t" for Tab/next column and "\\n" for Enter/next row — or option for select_option), "submit", "clear" (for type, default true when target given, false when target omitted), "url", "direction", "amount", "key" (supports combos like "Control+a", "Shift+Enter"), "source" ("el-X" for drag_and_drop start), "tab_id" (exact tab_id like "tab-2" without brackets for switch_tab/close_tab) }',
+      '- agent_text (string): clear short explanation for the user',
       '- should_call_myself (boolean): Autonomous loop flag. Set TRUE on every mid-task browser action (click, type, navigate, scroll, open_tab, switch_tab, request_screenshot, etc.) whenever more steps remain. Set FALSE ONLY when finished (action.type="finish", task_status="stop") OR pausing to wait for user reply, choice, confirmation, or login (action.type="wait", task_status="pause").',
       '- task (object): { "title": string, "summary": string, "approach": string, "status": "processing"|"pause"|"stop" }',
       '- task_status ("processing"|"pause"|"stop"): "processing" whenever should_call_myself=true; "pause" when waiting for human input/reply/login; "stop" when finished',
@@ -693,8 +699,12 @@ class OpenAiCompatibleAdapter implements LlmProviderAdapter {
     ].join('\n');
   }
 
-  private resolveReasoningParams(cfg: CustomLlmSettings, targetUrl: string): Record<string, any> {
-    if (!cfg.supportsReasoning) return {};
+  private resolveReasoningParams(
+    cfg: CustomLlmSettings,
+    targetUrl: string,
+    includeOffOptOut: boolean = true
+  ): Record<string, any> {
+    const effectiveMode: ReasoningMode = cfg.supportsReasoning ? cfg.reasoningMode : 'off';
 
     const fmt =
       cfg.reasoningParamFormat && cfg.reasoningParamFormat !== 'auto'
@@ -705,21 +715,27 @@ class OpenAiCompatibleAdapter implements LlmProviderAdapter {
             ? 'vllm'
             : 'openai';
 
+    if (effectiveMode === 'off') {
+      if (!includeOffOptOut) return {};
+      if (fmt === 'openrouter') return { reasoning: { enabled: false } };
+      if (fmt === 'vllm') return { chat_template_kwargs: { enable_thinking: false } };
+      return { reasoning_effort: 'none' };
+    }
+
     if (fmt === 'openrouter') {
-      if (cfg.reasoningMode === 'off') return { reasoning: { enabled: false } };
-      if (cfg.reasoningMode === 'low') return { reasoning: { effort: 'low' } };
-      return { reasoning: { enabled: true } };
+      if (effectiveMode === 'low') return { reasoning: { effort: 'low' } };
+      if (effectiveMode === 'medium') return { reasoning: { effort: 'medium' } };
+      return { reasoning: { effort: 'high' } };
     }
 
     if (fmt === 'vllm') {
-      if (cfg.reasoningMode === 'off') return { chat_template_kwargs: { enable_thinking: false } };
       return { chat_template_kwargs: { enable_thinking: true } };
     }
 
     // 'openai' (OpenAI / Groq / Together / NIM / Fireworks)
-    if (cfg.reasoningMode === 'off') return { reasoning_effort: 'none' };
-    if (cfg.reasoningMode === 'low') return { reasoning_effort: 'low' };
-    return { reasoning_effort: 'medium' };
+    if (effectiveMode === 'low') return { reasoning_effort: 'low' };
+    if (effectiveMode === 'medium') return { reasoning_effort: 'medium' };
+    return { reasoning_effort: 'high' };
   }
 
   public async generate(request: LlmInferenceRequest): Promise<LlmInferenceResult> {
@@ -796,7 +812,8 @@ class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       includeResponseFormat: boolean,
       maxTokens: number,
       openaiMessages: any[],
-      attempt: number
+      attempt: number,
+      includeOffOptOut: boolean = true
     ): Promise<{
       rawText: string;
       reasoningText: string;
@@ -806,7 +823,7 @@ class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       usage: any;
       responseModel: string;
     }> => {
-      const reasoningParams = this.resolveReasoningParams(cfg, targetUrl);
+      const reasoningParams = this.resolveReasoningParams(cfg, targetUrl, includeOffOptOut);
       const basePayload: Record<string, any> = {
         model: modelName,
         messages: openaiMessages,
@@ -1037,6 +1054,7 @@ class OpenAiCompatibleAdapter implements LlmProviderAdapter {
 
     let attemptMaxTokens = Number.isFinite(cfg.maxTokens) ? cfg.maxTokens : 2400;
     let useResponseFormat = true;
+    let useOffOptOutParam = true;
     let resolvedEndpointUrl: string | undefined;
     const retryEvents: LlmRetryEvent[] = [];
     let lastError: LlmDiagnosticError | null = null;
@@ -1053,21 +1071,33 @@ class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       for (let u = 0; u < urlsToTry.length; u++) {
         const targetUrl = urlsToTry[u];
         try {
-          try {
-            actualUsedResponseFormat = useResponseFormat;
-            remoteRes = await callRemote(targetUrl, useResponseFormat, attemptMaxTokens, openaiMessages, attempt);
-          } catch (firstErr: any) {
-            const status = firstErr?.diagnostics?.httpStatus;
-            const snippet = String(firstErr?.diagnostics?.rawSnippet || firstErr?.message || '').toLowerCase();
-            // Retry immediately without response_format if the remote inference server explicitly rejects json_object
-            if (useResponseFormat && status === 400 && snippet.includes('response_format')) {
-              useResponseFormat = false;
-              actualUsedResponseFormat = false;
-              remoteRes = await callRemote(targetUrl, false, attemptMaxTokens, openaiMessages, attempt);
-            } else {
-              throw firstErr;
+          const runWithCompatFallbacks = async (fmtFlag: boolean, optOutFlag: boolean) => {
+            try {
+              actualUsedResponseFormat = fmtFlag;
+              return await callRemote(targetUrl, fmtFlag, attemptMaxTokens, openaiMessages, attempt, optOutFlag);
+            } catch (err: any) {
+              const status = err?.diagnostics?.httpStatus;
+              const snippet = String(err?.diagnostics?.rawSnippet || err?.message || '').toLowerCase();
+              // Retry immediately without response_format if the remote inference server rejects json_object
+              if (fmtFlag && status === 400 && snippet.includes('response_format')) {
+                useResponseFormat = false;
+                return runWithCompatFallbacks(false, optOutFlag);
+              }
+              // When native reasoning is OFF, strip the opt-out field once if a strict endpoint rejects it as an unknown param
+              if (
+                optOutFlag &&
+                !nativeReasoningActive &&
+                status === 400 &&
+                /(?:reasoning_effort|reasoning|enable_thinking|chat_template_kwargs)/.test(snippet)
+              ) {
+                useOffOptOutParam = false;
+                return runWithCompatFallbacks(fmtFlag, false);
+              }
+              throw err;
             }
-          }
+          };
+
+          remoteRes = await runWithCompatFallbacks(useResponseFormat, useOffOptOutParam);
           resolvedEndpointUrl = targetUrl;
           httpErr = null;
           break;
@@ -1265,7 +1295,9 @@ class LlmGateway {
   }
 
   private normalizeReasoningMode(val: any): ReasoningMode {
-    if (val === 'off' || val === 'low' || val === 'on') return val;
+    const lower = String(val || '').toLowerCase();
+    if (lower === 'off' || lower === 'low' || lower === 'medium' || lower === 'high') return lower;
+    if (lower === 'on') return 'high';
     return 'low';
   }
 
@@ -1410,7 +1442,7 @@ class LlmGateway {
       if (next.custom.reasoningMode !== undefined && this.customSettings.supportsReasoning) {
         this.customSettings.reasoningMode = this.normalizeReasoningMode(next.custom.reasoningMode);
       }
-      if (next.custom.reasoningParamFormat !== undefined && this.customSettings.supportsReasoning) {
+      if (next.custom.reasoningParamFormat !== undefined) {
         this.customSettings.reasoningParamFormat = this.normalizeReasoningParamFormat(
           next.custom.reasoningParamFormat
         );

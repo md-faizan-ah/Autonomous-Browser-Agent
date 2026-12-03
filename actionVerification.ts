@@ -426,7 +426,106 @@ export function buildActionReceipt(
     };
   }
 
+  if (type === 'paste_data') {
+    if (res.changed) {
+      const diffNote =
+        typeof res.canvasDiffRatio === 'number' && res.canvasDiffRatio > 0
+          ? ` (canvas diff=${(res.canvasDiffRatio * 100).toFixed(2)}%)`
+          : '';
+      return {
+        tag: 'CONFIRMED_UPDATE',
+        summary: `${String(res.message || `Pasted ${res.format || 'text'} (${res.rowsCount || 1}x${res.colsCount || 1})`)}${diffNote}`,
+      };
+    }
+    return {
+      tag: 'NO_EFFECT',
+      summary: `${String(res.message || 'Paste executed')}, but neither DOM nor canvas pixels changed — verify active cell/editor focus before retrying.`,
+    };
+  }
+
+  if (type === 'copy_read') {
+    const hasCopied = Boolean(res.success && Number(res.charCount || 0) > 0);
+    return {
+      tag: hasCopied ? 'CONFIRMED_UPDATE' : 'NO_EFFECT',
+      afterValue: typeof res.copiedText === 'string' ? res.copiedText.slice(0, 200) : undefined,
+      summary: String(
+        res.message ||
+          (hasCopied
+            ? `Copied ${res.charCount} chars`
+            : 'Copy returned empty (no active selection or empty cell/region).')
+      ).slice(0, 260),
+    };
+  }
+
+  if (type === 'hover') {
+    const revealed = Array.isArray(res.revealedControls) && res.revealedControls.length > 0;
+    const changed = Boolean(res.changed || revealed || postTree !== preTree);
+    return {
+      tag: changed ? 'CONFIRMED_UPDATE' : 'NO_EFFECT',
+      summary: String(
+        res.message ||
+          (changed
+            ? `Hovered ${targetIdNorm || 'element'} -> new controls appeared`
+            : `Hovered ${targetIdNorm || 'element'} — no new hover controls appeared in AXT`)
+      ).slice(0, 240),
+    };
+  }
+
+  if (type === 'hover_at') {
+    const tag: ActionOutcomeTag = res.tooltipAppeared || postTree !== preTree
+      ? 'CONFIRMED_UPDATE'
+      : res.cursor && res.cursor !== 'default' && res.cursor !== 'auto'
+        ? 'EXECUTED'
+        : 'NO_EFFECT';
+    return {
+      tag,
+      summary: String(res.message || `Hovered at (${act?.x ?? '?'}, ${act?.y ?? '?'})`).slice(0, 220),
+    };
+  }
+
+  if (type === 'zoom_inspect') {
+    return {
+      tag: res.success === false ? 'FAILED' : 'EXECUTED',
+      summary: String(res.message || '2x zoomed crop captured for visual inspection on next turn.').slice(0, 220),
+    };
+  }
+
+  if (type === 'run_macro') {
+    return {
+      tag: res.changed ? 'CONFIRMED_UPDATE' : 'NO_EFFECT',
+      summary: String(
+        res.changed
+          ? res.message || `Macro executed ${res.stepsExecuted || 0} step(s) with visual/DOM updates`
+          : `${res.message || `Macro executed ${res.stepsExecuted || 0} step(s)`} — no DOM or canvas pixel change detected`
+      ).slice(0, 220),
+    };
+  }
+
   if (type === 'click' || type === 'click_visual' || type === 'click_at' || type === 'select_option' || type === 'double_click') {
+    if (res.isCanvas && (type === 'click_at' || type === 'double_click')) {
+      const coordDesc =
+        typeof act?.x === 'number' && typeof act?.y === 'number'
+          ? `(${Math.round(act.x)}, ${Math.round(act.y)})`
+          : targetIdNorm || 'canvas';
+      const verb = type === 'double_click' ? 'Double-clicked' : 'Clicked';
+      if (res.changed === false) {
+        return {
+          tag: 'NO_EFFECT',
+          targetLabel: `canvas ${coordDesc}`,
+          summary: `${verb} canvas at ${coordDesc} with 0% pixel diff and unchanged DOM — may be empty space or slightly off-target (use zoom_inspect or hover_at for tiny canvas targets).`,
+        };
+      }
+      const diffPct =
+        typeof res.canvasDiffRatio === 'number' && res.canvasDiffRatio > 0
+          ? ` (pixel diff=${(res.canvasDiffRatio * 100).toFixed(2)}%)`
+          : '';
+      return {
+        tag: 'CONFIRMED_UPDATE',
+        targetLabel: `canvas ${coordDesc}`,
+        summary: `${verb} canvas at ${coordDesc} -> canvas/DOM updated${diffPct}`,
+      };
+    }
+
     if (preTargetNode && (preTargetNode.role === 'option' || preTargetNode.role === 'menuitem')) {
       const optTokens = preTargetNode.name
         .toLowerCase()
@@ -495,7 +594,7 @@ export function buildActionReceipt(
   }
 
   if (type === 'drag_and_drop') {
-    const tag: ActionOutcomeTag = res.changed || res.isCanvasStroke ? 'CONFIRMED_UPDATE' : 'NO_EFFECT';
+    const tag: ActionOutcomeTag = res.changed ? 'CONFIRMED_UPDATE' : 'NO_EFFECT';
     return {
       tag,
       summary: String(res.message || (tag === 'CONFIRMED_UPDATE' ? 'Drag completed with visual/DOM change' : 'Drag produced no detected change')).slice(0, 200),

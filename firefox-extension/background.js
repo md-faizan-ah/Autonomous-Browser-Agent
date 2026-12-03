@@ -3,17 +3,17 @@
  * Maintains communication with the AI Agent server, captures tab viewports, and drives browser automation.
  */
 
-// Production Cloud Run URL for this deployment
-const DEFAULT_SERVER_URL = 'https://ais-dev-exfiywpcnb6acobye7ziaf-439861698598.asia-southeast1.run.app';
+// Default local server URL (rewritten automatically when downloaded via /api/extension/download)
+const DEFAULT_SERVER_URL = 'http://localhost:3000';
 
 let serverUrl = DEFAULT_SERVER_URL;
 let isConnected = false;
 let isPolling = false;
 let pollAbortController = null;
 
-// Load stored server URL, auto-upgrading away from legacy localhost
+// Load stored server URL if configured
 browser.storage.local.get(['serverUrl', 'autoConnect']).then((res) => {
-  if (res.serverUrl && res.serverUrl !== 'http://localhost:3000' && res.serverUrl !== 'http://localhost:8080') {
+  if (res.serverUrl) {
     serverUrl = res.serverUrl.replace(/\/+$/, '');
   } else {
     serverUrl = DEFAULT_SERVER_URL;

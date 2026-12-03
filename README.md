@@ -33,6 +33,26 @@ docker compose up --build
 
 Open `http://localhost:3000`.
 
+### Option A2: E2B Sandbox Template
+
+Uses `e2b.Dockerfile` (identical to `Dockerfile` but without `CMD`, so E2B does not freeze `server.ts` at build time before per-user `envs` exist):
+
+```bash
+e2b template create agent --dockerfile e2b.Dockerfile --cpu-count 2 --memory-mb 4096
+```
+
+When creating a new user sandbox in your backend, start the server **once** with `background: true` and `timeoutMs: 0` (so E2B's 60s default command timeout doesn't kill it), then poll `GET /api/health`:
+```ts
+const sandbox = await Sandbox.create('agent', { envs });
+await sandbox.commands.run('cd /app && npm run start > /tmp/core.log 2>&1', {
+  background: true,
+  timeoutMs: 0,
+  envs,
+});
+```
+
+Mount a persistent volume at `/app/.chrome-profile` when preserving browser logins across template upgrades.
+
 ### Option B: Local Node.js
 
 Requires **Node.js 20+** and **npm**:
@@ -123,8 +143,10 @@ Use the **Proxy** modal in the top bar (`/api/proxy/*`) to route Chromium throug
 | `chromiumManager.ts` | Stealth Patchright Chromium engine, dual-epoch DOM caching, viewport-pruned AXT extraction, nested scroll/input/drag execution |
 | `actionVerification.ts` | Post-action verification receipts (`CONFIRMED_UPDATE`, `POPUP_OPENED_UNCONFIRMED`, `REVERTED_OR_UNCHANGED`, etc.) & URL provenance checks |
 | `llmProvider.ts` | Unified OpenAI-compatible client, SSE streaming, reasoning-format handling, VLM fallback routing, adaptive JSON retries |
+| `coreAuth.ts` & `coreActivity.ts` | Optional HMAC JWT access gate (`frame-ancestors` + `HttpOnly` cookie/Bearer auth) and freeze-aware activity tracking (`/api/activity`) |
 | `extensionManager.ts` & `firefox-extension/` | Long-polling command bridge and sidebar integration for desktop Firefox |
 | `src/` | Monochrome workspace UI with interactive viewport, chat controls, Model/Proxy/Extension modals, and Payload Inspector |
+| `tests/` | Deterministic unit tests (`npm test`) covering URL provenance, AXT receipt diffing, JWT auth, and freeze-aware activity tracking |
 
 ---
 
@@ -141,5 +163,21 @@ Use the **Proxy** modal in the top bar (`/api/proxy/*`) to route Chromium throug
 
 ### 3. Heavy UI & Spatial Controls
 - **Nested Scrollable Panes**: Detects and targets independent scrollable containers (sidebars, modals, split tables, iframes) alongside document scrolling and `scroll_to_text`.
-- **Coordinate & Path Actions**: Supports `click_visual`, `click_at`, `select_option`, `hover`, `right_click`, `double_click`, and multi-point `drag_and_drop` paths for canvases and drawing apps.
+- **Coordinate & Path Actions**: Supports `click_visual`, `click_at`, `select_option`, `hover`, `hover_at`, `right_click`, `double_click`, `zoom_inspect`, `paste_data` (`tsv`/`html`/`svg`), `copy_read`, `run_macro`, and multi-point `drag_and_drop` paths.
 - **Native Stealth**: Uses Patchright's C++/CDP-level stealth with full Chromium (`channel: 'chromium'`), host-consistent `User-Agent`/WebGL, and automatic egress-IP timezone synchronization.
+
+---
+
+## Adaptive UI Domains (6 Modes)
+
+At every state capture, `chromiumManager.ts` classifies the active page strictly from live DOM, ARIA roles, layout geometry, and `<canvas>`/`<svg>` metrics (never hardcoded domain allowlists) into one of **6 adaptive execution modes**, automatically injecting domain-specific playbooks, tool anchors, and vision policy into `server.ts`:
+
+| Domain Mode | Typical Applications | Detection Signals | Execution & Reliability Strategy |
+| --- | --- | --- | --- |
+| `STANDARD_DOM` | Search, e-commerce, news, portals, standard forms | Standard semantic HTML controls, links, forms | Fast token-lean **AXT-first** navigation (`click`, `type`, `select_option`, `scroll`), with on-demand screenshots only when needed |
+| `GRID_SPREADSHEET` | Google Sheets, Excel Online, Airtable Grid | Formula bar / Name Box anchors, `grid` / `gridcell` roles, or spreadsheet `<canvas>` | Cell jump via Name Box + single-turn bulk table population via `paste_data(format="tsv")` and `copy_read` inspection |
+| `RICH_TEXT_EDITOR` | Google Docs, Word Online, TinyMCE, CKEditor, Quill | Classic formatting toolbar (`Bold`, `Italic`, `Font size`, `Align`) + large editable canvas/frame | Structured document insertion via `paste_data(format="html")` and clipboard readback rather than slow key-by-key typing |
+| `SAAS_WORKSPACE` | Notion, Linear, Jira, Asana, Coda, Slack | Multi-block editors (`data-block-id`, `.ProseMirror`, Slate/Lexical), `plaintext-only` blocks, workspace sidebar split, DB view tabs (`Board`/`Table`/`Timeline`), or floating portal overlays | Auto-vision grounding across sidebar/properties/canvas/popovers, `Ctrl/Cmd+K` quick jump, non-destructive block `type()` (preserves multi-block pages unless `clear: true`), real keystrokes for `/` & `@` menus, non-ARIA portal extraction (`.notion-overlay-container`, Radix, Floating UI), **Focus → Edit → Commit**, and direct AXT exposure & one-click activation of hover-revealed row/block handles |
+| `SPATIAL_CANVAS_WORKSPACE` | Figma, Excalidraw, Miro, tldraw, Canva, Photopea | Large interactive `<canvas>` + drawing/shape toolbars, crosshair/grab cursors, or zoom `%` controls | Auto-vision grounding, toolbar-first `[el-X]` selection, multi-step `run_macro`, `paste_data(format="svg")`, continuous `drag_and_drop` stroke paths, and 2x `zoom_inspect` for dense handles |
+| `DATA_VIZ_CANVAS` | Grafana, Looker, Tableau, Power BI, financial charts | Large `<canvas>` or `<svg>` charts/maps alongside BI filters (`Date range`, `Granularity`, `Slicer`) | Auto-vision grounding, DOM filter control first, non-destructive `hover_at(x, y)` tooltip probing, and `zoom_inspect(x, y)` for dense legends/axes |
+

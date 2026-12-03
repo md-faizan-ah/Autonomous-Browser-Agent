@@ -5,10 +5,15 @@ export type ActionType =
   | 'click_at'
   | 'right_click'
   | 'hover'
+  | 'hover_at'
   | 'type'
   | 'select_option'
   | 'press_key'
   | 'drag_and_drop'
+  | 'paste_data'
+  | 'copy_read'
+  | 'zoom_inspect'
+  | 'run_macro'
   | 'scroll'
   | 'scroll_to_text'
   | 'go_back'
@@ -20,6 +25,54 @@ export type ActionType =
   | 'wait'
   | 'finish';
 
+export type UiRenderingMode =
+  | 'STANDARD_DOM'
+  | 'GRID_SPREADSHEET'
+  | 'RICH_TEXT_EDITOR'
+  | 'SAAS_WORKSPACE'
+  | 'SPATIAL_CANVAS_WORKSPACE'
+  | 'DATA_VIZ_CANVAS';
+
+export type UiCapability =
+  | 'DOM_AXT'
+  | 'BLOCK_EDITOR'
+  | 'PORTAL_OVERLAY'
+  | 'GRID_CLIPBOARD'
+  | 'DOC_CLIPBOARD'
+  | 'SVG_CLIPBOARD'
+  | 'CANVAS_VISUAL'
+  | 'MACRO';
+
+export interface UiProfile {
+  mode: UiRenderingMode;
+  confidence: 'high' | 'medium';
+  signals: string[];
+  capabilities: UiCapability[];
+  activeOverlayCount?: number;
+  anchors: {
+    nameBoxEl?: string;
+    formulaBarEl?: string;
+    editorEl?: string;
+    sidebarEl?: string;
+    activeOverlayEl?: string;
+    mainCanvasEl?: string;
+    mainCanvasRect?: { x: number; y: number; width: number; height: number };
+  };
+}
+
+export interface MacroStep {
+  op: 'click_at' | 'double_click_at' | 'drag' | 'type' | 'press_key' | 'paste_data' | 'wait_ms';
+  x?: number;
+  y?: number;
+  from_x?: number;
+  from_y?: number;
+  path?: Array<{ x: number; y: number }>;
+  value?: string;
+  key?: string;
+  format?: 'tsv' | 'html' | 'svg' | 'text';
+  ms?: number;
+}
+
 export interface BrowserAction {
   type: ActionType;
   target?: string;
@@ -29,6 +82,10 @@ export interface BrowserAction {
   from_x?: number;
   from_y?: number;
   path?: Array<{ x: number; y: number }>;
+  radius?: number;
+  format?: 'tsv' | 'html' | 'svg' | 'text';
+  select_all?: boolean;
+  steps?: MacroStep[];
   source?: string;
   key?: string;
   value?: string;
@@ -61,6 +118,7 @@ export interface AgentMemoryFailedRoute {
 }
 
 export interface AgentMemory {
+  scratchpad?: string;
   working_notes?: string[];
   facts?: AgentMemoryFact[];
   candidates?: AgentMemoryCandidate[];
@@ -121,6 +179,10 @@ export interface AgentTask {
   last_action_receipt?: ActionReceipt;
   force_brain_next?: boolean;
   include_screenshot_next?: boolean;
+  pending_zoom_image?: string;
+  pending_zoom_label?: string;
+  consecutive_grid_single_types?: number;
+  consecutive_copy_reads?: number;
   attempted_action_keys?: string[];
   memory_overflow_count?: number;
   turns_on_same_path?: number;
@@ -192,14 +254,6 @@ export interface BrowserTab {
   title: string;
   url: string;
   isLoading?: boolean;
-}
-
-export interface StrippedHtmlInfo {
-  rawLength: number;
-  cleanedLength: number;
-  reductionPercentage: number;
-  elementCount: number;
-  html: string;
 }
 
 export interface FocusedElementInfo {
@@ -276,6 +330,7 @@ export interface RealBrowserStateResponse {
   };
   hasCanvas?: boolean;
   hasWorkspaceCanvas?: boolean;
+  uiProfile?: UiProfile;
   elementLinks?: Record<string, string>;
   elementCount: number;
   rawHtmlLength?: number;
@@ -287,7 +342,7 @@ export interface RealBrowserStateResponse {
 }
 
 export type LlmProviderType = 'custom';
-export type ReasoningMode = 'off' | 'low' | 'on';
+export type ReasoningMode = 'off' | 'low' | 'medium' | 'high';
 export type ReasoningParamFormat = 'auto' | 'openai' | 'openrouter' | 'vllm';
 
 export interface CustomLlmSettings {

@@ -1,8 +1,11 @@
 import { chromium } from 'patchright';
 import type { BrowserContext, Page } from 'patchright';
 import { spawn, execFile } from 'child_process';
+import { AsyncLocalStorage } from 'async_hooks';
 import fs from 'fs';
 import path from 'path';
+import type { UiProfile, UiRenderingMode, UiCapability, MacroStep } from './src/types/browser.ts';
+import { computePngPixelDiff, renderZoomGridPngDataUrl } from './pngPixelTools.ts';
 
 export interface RealTabInfo {
   id: string;
@@ -90,6 +93,7 @@ export interface RealBrowserState {
   };
   hasCanvas?: boolean;
   hasWorkspaceCanvas?: boolean;
+  uiProfile?: UiProfile;
   elementLinks?: Record<string, string>;
   elementCount: number;
   rawHtmlLength?: number;
@@ -155,6 +159,618 @@ class ChromiumManager {
   private stealthAppliedPages: WeakSet<Page> = new WeakSet();
   private pageInFlightRequests: WeakMap<Page, Map<any, number>> = new WeakMap();
   private readonly userDataDir: string = path.resolve(process.cwd(), '.chrome-profile');
+  private static patchrightGuardInstalled = false;
+  private static frameContextRetryAls = new AsyncLocalStorage<{ frame: any; world: string; attempt: number }>();
+
+  private installPatchrightFrameContextGuard(page: Page): void {
+    if (ChromiumManager.patchrightGuardInstalled) return;
+    try {
+      const mainFrameApi: any = page.mainFrame();
+      const implFrame: any = mainFrameApi?._connection?.toImpl?.(mainFrameApi);
+      const frameProto = implFrame ? Object.getPrototypeOf(implFrame) : null;
+      if (!frameProto || typeof frameProto._context !== 'function') return;
+      if ((frameProto._context as any).__antiLoopGuarded) {
+        ChromiumManager.patchrightGuardInstalled = true;
+        return;
+      }
+
+      const origContext: (this: any, world: string) => Promise<any> = frameProto._context;
+      const als = ChromiumManager.frameContextRetryAls;
+
+      const guardedContext = async function (this: any, world: string): Promise<any> {
+        const store = als.getStore();
+        const attempt = store && store.frame === this && store.world === world ? store.attempt + 1 : 1;
+
+        if (attempt > 1) {
+          if (typeof this._isDetached === 'function' && this._isDetached()) {
+            throw new Error('Frame was detached');
+          }
+          if (
+            this._page?.isClosedOrClosingOrCrashed?.() ||
+            this._page?.browserContext?.isClosingOrClosed?.() ||
+            this._page?.browserContext?._browser?._startedClosing
+          ) {
+            throw new Error('Frame target closed');
+          }
+          if (attempt > 6) {
+            throw new Error(`Frame execution context unavailable (${world}) after ${attempt - 1} retries`);
+          }
+          // Yield to the macrotask queue so tight retries never starve Node's HTTP server
+          await new Promise((resolve) => setTimeout(resolve, Math.min(40, (attempt - 1) * 10)));
+          if (typeof this._isDetached === 'function' && this._isDetached()) {
+            throw new Error('Frame was detached');
+          }
+        }
+
+        return als.run({ frame: this, world, attempt }, () => origContext.call(this, world));
+      };
+
+      (guardedContext as any).__antiLoopGuarded = true;
+      frameProto._context = guardedContext;
+      ChromiumManager.patchrightGuardInstalled = true;
+      console.log('[Patchright Engine] Installed Frame._context anti-recursion guard.');
+    } catch (err: any) {
+      console.warn('[Patchright Engine] Could not install Frame._context guard:', err?.message || err);
+    }
+  }
+
+  private screencastSubscribers: Set<(frameBuffer: Buffer) => void> = new Set();
+  private metaSubscribers: Set<
+    (meta: { url: string; title: string; activeTabId: string; tabs: RealTabInfo[] }) => void
+  > = new Set();
+  private screencastPage: Page | null = null;
+  private screencastCdp: any = null;
+  private screencastListenerAttached: WeakSet<any> = new WeakSet();
+  private screencastSyncQueue: Promise<void> = Promise.resolve();
+  private lastScreencastBuffer: Buffer | null = null;
+  private metaBroadcastTimer: NodeJS.Timeout | null = null;
+  private manualPendingEvents: Array<{
+    type: string;
+    x?: number;
+    y?: number;
+    button?: 'left' | 'right' | 'middle';
+    deltaX?: number;
+    deltaY?: number;
+    text?: string;
+    key?: string;
+    clickCount?: number;
+  }> = [];
+  private manualFlushPromise: Promise<void> | null = null;
+  private manualButtonsMask = 0;
+
+  public subscribeScreencast(
+    onFrame: (frameBuffer: Buffer) => void,
+    onMeta?: (meta: { url: string; title: string; activeTabId: string; tabs: RealTabInfo[] }) => void
+  ): () => void {
+    this.screencastSubscribers.add(onFrame);
+    if (onMeta) {
+      this.metaSubscribers.add(onMeta);
+    }
+
+    if (this.lastScreencastBuffer) {
+      try {
+        onFrame(this.lastScreencastBuffer);
+      } catch {}
+    } else if (this.context && !this.isInitializing) {
+      void this.captureScreenshotPreview()
+        .then((preview) => {
+          if (!preview?.screenshotBase64 || !this.screencastSubscribers.has(onFrame)) return;
+          const idx = preview.screenshotBase64.indexOf(',');
+          const b64 = idx >= 0 ? preview.screenshotBase64.slice(idx + 1) : preview.screenshotBase64;
+          const buf = Buffer.from(b64, 'base64');
+          this.lastScreencastBuffer = buf;
+          onFrame(buf);
+        })
+        .catch(() => {});
+    }
+
+    void this.syncScreencastTarget();
+    void this.broadcastMetaNow();
+
+    return () => {
+      this.screencastSubscribers.delete(onFrame);
+      if (onMeta) {
+        this.metaSubscribers.delete(onMeta);
+      }
+      if (this.screencastSubscribers.size === 0) {
+        void this.syncScreencastTarget();
+      }
+    };
+  }
+
+  private scheduleBroadcastMeta(): void {
+    if (this.metaSubscribers.size === 0) return;
+    if (this.metaBroadcastTimer) return;
+    this.metaBroadcastTimer = setTimeout(() => {
+      this.metaBroadcastTimer = null;
+      void this.broadcastMetaNow();
+    }, 90);
+  }
+
+  private async broadcastMetaNow(): Promise<void> {
+    if (this.metaSubscribers.size === 0 || !this.context || this.isInitializing) return;
+    try {
+      const page = this.pages.get(this.activePageId);
+      if (!page || page.isClosed()) return;
+      const tabs = await this.getTabs();
+      const activeEntry = tabs.find((t) => t.id === this.activePageId);
+      const url = page.url() || activeEntry?.url || '';
+      const title = activeEntry?.title || '';
+      const payload = {
+        url,
+        title,
+        activeTabId: this.activePageId,
+        tabs,
+      };
+      for (const cb of this.metaSubscribers) {
+        try {
+          cb(payload);
+        } catch {}
+      }
+    } catch {}
+  }
+
+  private async emitScreencastSnapshot(page: Page): Promise<void> {
+    if (this.screencastSubscribers.size === 0 || !this.context || page.isClosed()) return;
+    if (this.pages.get(this.activePageId) !== page) return;
+    try {
+      const cdp = await this.getCDPSession(page).catch(() => null);
+      let buf: Buffer | null = null;
+      if (cdp) {
+        const res = await Promise.race([
+          cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 54 }).catch(() => null),
+          new Promise<null>((r) => setTimeout(() => r(null), 900)),
+        ]);
+        if (res?.data) {
+          buf = Buffer.from(res.data, 'base64');
+        }
+      }
+      if (!buf) {
+        const b64 = await this.capturePageJpegBase64(page).catch(() => '');
+        if (b64) {
+          const idx = b64.indexOf(',');
+          buf = Buffer.from(idx >= 0 ? b64.slice(idx + 1) : b64, 'base64');
+        }
+      }
+      if (!buf || page.isClosed() || this.pages.get(this.activePageId) !== page) return;
+      this.lastScreencastBuffer = buf;
+      this.lastPreviewShotAt = Date.now();
+      for (const cb of this.screencastSubscribers) {
+        try {
+          cb(buf);
+        } catch {}
+      }
+    } catch {}
+  }
+
+  private syncScreencastTarget(): Promise<void> {
+    const task = this.screencastSyncQueue.then(async () => {
+      if (this.screencastSubscribers.size === 0 || !this.context) {
+        if (this.screencastCdp) {
+          await this.screencastCdp.send('Page.stopScreencast').catch(() => {});
+          this.screencastCdp = null;
+          this.screencastPage = null;
+        }
+        return;
+      }
+
+      if (this.isInitializing) return;
+      const page = this.pages.get(this.activePageId);
+      if (!page || page.isClosed()) return;
+
+      const pageChanged = this.screencastPage !== page;
+      if (pageChanged) {
+        this.lastScreencastBuffer = null;
+      }
+
+      let cdp: any = null;
+      try {
+        cdp = await this.getCDPSession(page);
+      } catch {
+        return;
+      }
+
+      if (this.screencastCdp === cdp && this.screencastPage === page) {
+        return;
+      }
+
+      if (this.screencastCdp && this.screencastCdp !== cdp) {
+        await this.screencastCdp.send('Page.stopScreencast').catch(() => {});
+      }
+
+      if (!this.screencastListenerAttached.has(cdp)) {
+        this.screencastListenerAttached.add(cdp);
+        cdp.on('Page.screencastFrame', (evt: any) => {
+          if (evt?.sessionId) {
+            cdp.send('Page.screencastFrameAck', { sessionId: evt.sessionId }).catch(() => {});
+          }
+          if (this.screencastCdp !== cdp || this.screencastSubscribers.size === 0) return;
+          if (!evt?.data) return;
+          const buf = Buffer.from(evt.data, 'base64');
+          this.lastScreencastBuffer = buf;
+          this.lastPreviewShotAt = Date.now();
+          for (const cb of this.screencastSubscribers) {
+            try {
+              cb(buf);
+            } catch {}
+          }
+        });
+      }
+
+      this.screencastPage = page;
+      this.screencastCdp = cdp;
+      const switchedAt = Date.now();
+      try {
+        await cdp.send('Page.startScreencast', {
+          format: 'jpeg',
+          quality: 54,
+          maxWidth: 1120,
+          maxHeight: 700,
+          everyNthFrame: 1,
+        });
+      } catch {
+        // Retry once with fresh CDP session if target detached/reset
+        try {
+          const freshCdp = await this.getCDPSession(page, true);
+          if (!this.screencastListenerAttached.has(freshCdp)) {
+            this.screencastListenerAttached.add(freshCdp);
+            freshCdp.on('Page.screencastFrame', (evt: any) => {
+              if (evt?.sessionId) {
+                freshCdp.send('Page.screencastFrameAck', { sessionId: evt.sessionId }).catch(() => {});
+              }
+              if (this.screencastCdp !== freshCdp || this.screencastSubscribers.size === 0) return;
+              if (!evt?.data) return;
+              const buf = Buffer.from(evt.data, 'base64');
+              this.lastScreencastBuffer = buf;
+              this.lastPreviewShotAt = Date.now();
+              for (const cb of this.screencastSubscribers) {
+                try {
+                  cb(buf);
+                } catch {}
+              }
+            });
+          }
+          this.screencastCdp = freshCdp;
+          await freshCdp.send('Page.startScreencast', {
+            format: 'jpeg',
+            quality: 54,
+            maxWidth: 1120,
+            maxHeight: 700,
+            everyNthFrame: 1,
+          });
+        } catch {}
+      }
+
+      // If switching to an idle/static page that didn't immediately emit a screencast frame, push 1 snapshot
+      if (pageChanged) {
+        setTimeout(() => {
+          if (this.screencastPage === page && this.lastPreviewShotAt < switchedAt) {
+            void this.emitScreencastSnapshot(page);
+          }
+        }, 120);
+      }
+    });
+    this.screencastSyncQueue = task.catch(() => {});
+    return this.screencastSyncQueue;
+  }
+
+  private enqueueManualEvent(ev: {
+    type: string;
+    x?: number;
+    y?: number;
+    button?: 'left' | 'right' | 'middle';
+    deltaX?: number;
+    deltaY?: number;
+    text?: string;
+    key?: string;
+    clickCount?: number;
+  }): void {
+    const last = this.manualPendingEvents[this.manualPendingEvents.length - 1];
+    if (ev.type === 'mouse_move' && last?.type === 'mouse_move') {
+      last.x = ev.x;
+      last.y = ev.y;
+      return;
+    }
+    if (ev.type === 'wheel' && last?.type === 'wheel') {
+      last.x = typeof ev.x === 'number' ? ev.x : last.x;
+      last.y = typeof ev.y === 'number' ? ev.y : last.y;
+      last.deltaX = (last.deltaX || 0) + (typeof ev.deltaX === 'number' ? ev.deltaX : 0);
+      last.deltaY = (last.deltaY || 0) + (typeof ev.deltaY === 'number' ? ev.deltaY : 0);
+      return;
+    }
+    if (ev.type === 'insert_text' && last?.type === 'insert_text') {
+      last.text = `${last.text || ''}${ev.text || ''}`;
+      return;
+    }
+    this.manualPendingEvents.push({ ...ev });
+  }
+
+  private async executeSingleManualEvent(ev: {
+    type: string;
+    x?: number;
+    y?: number;
+    button?: 'left' | 'right' | 'middle';
+    deltaX?: number;
+    deltaY?: number;
+    text?: string;
+    key?: string;
+    clickCount?: number;
+  }): Promise<void> {
+    if (!this.context) await this.init();
+    const page = this.pages.get(this.activePageId) || (await this.getActivePage());
+    if (!page || page.isClosed()) return;
+
+    const vp = page.viewportSize() || { width: 1280, height: 800 };
+    const clampX = (raw?: number) =>
+      Math.max(0, Math.min(vp.width - 1, Math.round(typeof raw === 'number' && Number.isFinite(raw) ? raw : vp.width / 2)));
+    const clampY = (raw?: number) =>
+      Math.max(0, Math.min(vp.height - 1, Math.round(typeof raw === 'number' && Number.isFinite(raw) ? raw : vp.height / 2)));
+    const btn: 'left' | 'right' | 'middle' =
+      ev.button === 'right' || ev.button === 'middle' ? ev.button : 'left';
+    const btnBit = btn === 'left' ? 1 : btn === 'right' ? 2 : 4;
+    const clickCount = Math.max(1, Math.min(3, Math.round(Number(ev.clickCount) || 1)));
+
+    let cdp: any = null;
+    try {
+      cdp = await this.getCDPSession(page);
+    } catch {}
+
+    switch (ev.type) {
+      case 'mouse_move': {
+        const x = clampX(ev.x);
+        const y = clampY(ev.y);
+        const activeButton =
+          this.manualButtonsMask & 1
+            ? 'left'
+            : this.manualButtonsMask & 2
+            ? 'right'
+            : this.manualButtonsMask & 4
+            ? 'middle'
+            : 'none';
+        if (cdp) {
+          await cdp
+            .send('Input.dispatchMouseEvent', {
+              type: 'mouseMoved',
+              x,
+              y,
+              button: activeButton,
+              buttons: this.manualButtonsMask,
+            })
+            .catch(() => page.mouse.move(x, y));
+        } else {
+          await page.mouse.move(x, y).catch(() => {});
+        }
+        break;
+      }
+      case 'mouse_down': {
+        const x = clampX(ev.x);
+        const y = clampY(ev.y);
+        this.manualButtonsMask |= btnBit;
+        if (cdp) {
+          await cdp
+            .send('Input.dispatchMouseEvent', {
+              type: 'mousePressed',
+              x,
+              y,
+              button: btn,
+              buttons: this.manualButtonsMask,
+              clickCount,
+            })
+            .catch(async () => {
+              await page.mouse.move(x, y).catch(() => {});
+              await page.mouse.down({ button: btn, clickCount }).catch(() => {});
+            });
+        } else {
+          await page.mouse.move(x, y).catch(() => {});
+          await page.mouse.down({ button: btn, clickCount }).catch(() => {});
+        }
+        break;
+      }
+      case 'mouse_up': {
+        const x = clampX(ev.x);
+        const y = clampY(ev.y);
+        this.manualButtonsMask &= ~btnBit;
+        if (cdp) {
+          await cdp
+            .send('Input.dispatchMouseEvent', {
+              type: 'mouseReleased',
+              x,
+              y,
+              button: btn,
+              buttons: this.manualButtonsMask,
+              clickCount,
+            })
+            .catch(async () => {
+              await page.mouse.move(x, y).catch(() => {});
+              await page.mouse.up({ button: btn, clickCount }).catch(() => {});
+            });
+        } else {
+          await page.mouse.move(x, y).catch(() => {});
+          await page.mouse.up({ button: btn, clickCount }).catch(() => {});
+        }
+        this.invalidateStateCache();
+        break;
+      }
+      case 'click': {
+        const x = clampX(ev.x);
+        const y = clampY(ev.y);
+        if (cdp) {
+          await cdp
+            .send('Input.dispatchMouseEvent', {
+              type: 'mousePressed',
+              x,
+              y,
+              button: btn,
+              buttons: btnBit,
+              clickCount,
+            })
+            .catch(() => {});
+          await cdp
+            .send('Input.dispatchMouseEvent', {
+              type: 'mouseReleased',
+              x,
+              y,
+              button: btn,
+              buttons: 0,
+              clickCount,
+            })
+            .catch(() => {});
+        } else {
+          await page.mouse.click(x, y, { button: btn, clickCount }).catch(() => {});
+        }
+        this.invalidateStateCache();
+        break;
+      }
+      case 'dblclick': {
+        const x = clampX(ev.x);
+        const y = clampY(ev.y);
+        if (cdp) {
+          for (let i = 1; i <= 2; i++) {
+            await cdp
+              .send('Input.dispatchMouseEvent', {
+                type: 'mousePressed',
+                x,
+                y,
+                button: 'left',
+                buttons: 1,
+                clickCount: i,
+              })
+              .catch(() => {});
+            await cdp
+              .send('Input.dispatchMouseEvent', {
+                type: 'mouseReleased',
+                x,
+                y,
+                button: 'left',
+                buttons: 0,
+                clickCount: i,
+              })
+              .catch(() => {});
+          }
+        } else {
+          await page.mouse.dblclick(x, y).catch(() => {});
+        }
+        this.invalidateStateCache();
+        break;
+      }
+      case 'wheel': {
+        const x = clampX(ev.x);
+        const y = clampY(ev.y);
+        const dx =
+          typeof ev.deltaX === 'number' && Number.isFinite(ev.deltaX)
+            ? Math.max(-2400, Math.min(2400, Math.round(ev.deltaX)))
+            : 0;
+        const dy =
+          typeof ev.deltaY === 'number' && Number.isFinite(ev.deltaY)
+            ? Math.max(-2400, Math.min(2400, Math.round(ev.deltaY)))
+            : 0;
+        if (dx === 0 && dy === 0) break;
+
+        let sentViaCdp = false;
+        if (cdp) {
+          try {
+            await cdp.send('Input.dispatchMouseEvent', {
+              type: 'mouseWheel',
+              x,
+              y,
+              deltaX: dx,
+              deltaY: dy,
+              modifiers: 0,
+            });
+            sentViaCdp = true;
+          } catch {
+            try {
+              const freshCdp = await this.getCDPSession(page, true);
+              await freshCdp.send('Input.dispatchMouseEvent', {
+                type: 'mouseWheel',
+                x,
+                y,
+                deltaX: dx,
+                deltaY: dy,
+                modifiers: 0,
+              });
+              sentViaCdp = true;
+            } catch {}
+          }
+        }
+        if (!sentViaCdp) {
+          await page.mouse.move(x, y).catch(() => {});
+          await page.mouse.wheel(dx, dy).catch(() => {});
+        }
+        this.invalidateStateCache();
+        break;
+      }
+      case 'insert_text': {
+        const txt = typeof ev.text === 'string' ? ev.text : '';
+        if (txt) {
+          if (cdp) {
+            await cdp.send('Input.insertText', { text: txt }).catch(() => page.keyboard.insertText(txt));
+          } else {
+            await page.keyboard.insertText(txt).catch(() => {});
+          }
+          this.invalidateStateCache();
+        }
+        break;
+      }
+      case 'key_press': {
+        const k = typeof ev.key === 'string' ? ev.key.trim() : '';
+        if (k) {
+          await page.keyboard.press(k).catch(() => {});
+          this.invalidateStateCache();
+        }
+        break;
+      }
+      case 'clear_input': {
+        await page.keyboard.press('Control+a').catch(() => {});
+        await page.keyboard.press('Backspace').catch(() => {});
+        this.invalidateStateCache();
+        break;
+      }
+    }
+  }
+
+  // Zero-overhead manual user interaction path: coalesced & dispatched directly via CDP without AX/state extraction
+  public dispatchManualInput(input: {
+    type: string;
+    x?: number;
+    y?: number;
+    button?: 'left' | 'right' | 'middle';
+    deltaX?: number;
+    deltaY?: number;
+    text?: string;
+    key?: string;
+    clickCount?: number;
+    events?: Array<Record<string, any>>;
+  }): Promise<void> {
+    if (input.type === 'batch' && Array.isArray(input.events)) {
+      for (const item of input.events) {
+        if (item && typeof item.type === 'string') {
+          this.enqueueManualEvent(item as any);
+        }
+      }
+    } else if (typeof input.type === 'string') {
+      this.enqueueManualEvent(input);
+    }
+
+    if (!this.manualFlushPromise) {
+      this.manualFlushPromise = (async () => {
+        try {
+          while (this.manualPendingEvents.length > 0) {
+            const next = this.manualPendingEvents.shift();
+            if (!next) continue;
+            await this.executeSingleManualEvent(next).catch(() => {});
+          }
+        } finally {
+          this.manualFlushPromise = null;
+          if (this.manualPendingEvents.length > 0) {
+            void this.dispatchManualInput({ type: 'noop' });
+          }
+        }
+      })();
+    }
+
+    return this.manualFlushPromise;
+  }
 
   private getStealthProfile(): {
     majorVersion: string;
@@ -664,6 +1280,10 @@ class ChromiumManager {
       console.log(`[Patchright Engine] Persistent context ready at ${this.userDataDir} (timezone: ${this.activeTimezoneId}, Chrome/${stealthProfile.majorVersion}).`);
 
       await this.context
+        .grantPermissions(['clipboard-read', 'clipboard-write'])
+        .catch(() => {});
+
+      await this.context
         .addInitScript(this.buildStealthInitScript())
         .catch(() => {});
 
@@ -689,16 +1309,22 @@ class ChromiumManager {
         this.pages.clear();
         this.activePageId = 'tab-1';
         this.tabCounter = 0;
+        this.screencastPage = null;
+        this.screencastCdp = null;
+        this.lastScreencastBuffer = null;
       });
 
       // Automatically detect any popups or new tabs (e.g. window.open)
       this.context.on('page', (newPage: Page) => {
         const id = this.registerPage(newPage);
         this.activePageId = id;
+        void this.syncScreencastTarget();
+        this.scheduleBroadcastMeta();
       });
 
       const existingPages = this.context.pages().filter((p) => !p.isClosed());
       const initialPage = existingPages.length > 0 ? existingPages[0] : await this.context.newPage();
+      this.installPatchrightFrameContextGuard(initialPage);
       for (const p of existingPages) {
         this.registerPage(p);
       }
@@ -710,6 +1336,8 @@ class ChromiumManager {
         await this.fastGotoAndReady(initialPage, 'https://www.google.com', 10000, 550).catch(() => {});
       }
         console.log(`[Chromium] Persistent Stealth Chromium active on ${this.activePageId}.`);
+        void this.syncScreencastTarget();
+        this.scheduleBroadcastMeta();
       } catch (err) {
         console.error('[Chromium] Failed to launch persistent Chromium:', err);
         throw err;
@@ -723,6 +1351,7 @@ class ChromiumManager {
   }
 
   private registerPage(page: Page): string {
+    this.installPatchrightFrameContextGuard(page);
     for (const [id, p] of this.pages.entries()) {
       if (p === page) return id;
     }
@@ -767,6 +1396,7 @@ class ChromiumManager {
         reqMap.clear();
         const fUrl = frame.url();
         if (fUrl) this.recordObservedUrl(fUrl);
+        this.scheduleBroadcastMeta();
       }
     });
 
@@ -776,6 +1406,7 @@ class ChromiumManager {
         .then((t) => {
           if (t && !page.isClosed()) {
             this.pageTitleCache.set(page, { url: page.url(), title: t });
+            this.scheduleBroadcastMeta();
           }
         })
         .catch(() => {});
@@ -788,7 +1419,9 @@ class ChromiumManager {
       if (this.activePageId === id) {
         const remaining = Array.from(this.pages.keys());
         this.activePageId = remaining[remaining.length - 1] || 'tab-1';
+        void this.syncScreencastTarget();
       }
+      this.scheduleBroadcastMeta();
     });
 
     page.on('crash', () => {
@@ -1415,12 +2048,11 @@ class ChromiumManager {
           const focused = getProp(node, 'focused');
           const disabled = getProp(node, 'disabled');
 
-          if (expanded !== undefined) extras.push(`expanded: ${expanded}`);
+          if (effectiveRole === 'combobox' && expanded === true) extras.push('expanded: true');
           if (selected === true) extras.push('selected: true');
           if (checked !== undefined && checked !== 'false' && checked !== false) extras.push(`checked: ${checked}`);
           if (disabled === true) extras.push('disabled: true');
           if (focused === true) extras.push('focused: true');
-          if (inModal || modalProp) extras.push('in_modal: true');
 
           let line = `${indent}- [${id}] ${effectiveRole} "${safeName}"`;
           if (effectiveRole === 'link' && typeof linkUrl === 'string' && linkUrl.startsWith('http')) {
@@ -2047,13 +2679,32 @@ class ChromiumManager {
                   const gy = rect.top + offY;
                   if (gy + rect.height <= 0 || gy >= vh || gx + rect.width <= 0 || gx >= vw) continue;
 
+                  const roleAttr = (el.getAttribute('role') || '').toLowerCase();
+                  const inputType = tag === 'input' ? String((el as HTMLInputElement).type || '').toLowerCase() : '';
+                  const isSubmitBtn = tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset');
+                  const ceAttr = (el.getAttribute('contenteditable') || '').toLowerCase();
+                  const isEditableEl =
+                    tag === 'input' ||
+                    tag === 'textarea' ||
+                    tag === 'select' ||
+                    el.isContentEditable ||
+                    ceAttr === 'true' ||
+                    ceAttr === 'plaintext-only' ||
+                    roleAttr === 'textbox' ||
+                    roleAttr === 'searchbox' ||
+                    roleAttr === 'combobox';
+
                   const isCanvas = tag === 'canvas';
-                  const isHugeWrapper = !isCanvas && rect.width > vw * 0.85 && rect.height > vh * 0.7;
+                  const isHugeWrapper = !isCanvas && !isEditableEl && rect.width > vw * 0.85 && rect.height > vh * 0.7;
                   if (isHugeWrapper) continue;
 
                   if (isHiddenAttrAnc(el)) continue;
                   if (activeModal && !activeModal.contains(el)) {
-                    if (!el.closest('[role="dialog"], [aria-modal="true"], [role="menu"], [role="listbox"]')) {
+                    if (
+                      !el.closest(
+                        '[role="dialog"], [aria-modal="true"], [role="menu"], [role="listbox"], .notion-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .ant-popover, .tippy-box'
+                      )
+                    ) {
                       continue;
                     }
                   }
@@ -2063,18 +2714,6 @@ class ChromiumManager {
                     ancVisibleCache.set(el, false);
                     continue;
                   }
-
-                  const roleAttr = (el.getAttribute('role') || '').toLowerCase();
-                  const inputType = tag === 'input' ? String((el as HTMLInputElement).type || '').toLowerCase() : '';
-                  const isSubmitBtn = tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset');
-                  const isEditableEl =
-                    tag === 'input' ||
-                    tag === 'textarea' ||
-                    tag === 'select' ||
-                    el.getAttribute('contenteditable') === 'true' ||
-                    roleAttr === 'textbox' ||
-                    roleAttr === 'searchbox' ||
-                    roleAttr === 'combobox';
 
                   const cls = typeof el.className === 'string' ? el.className : '';
                   const hasBtnClass =
@@ -2249,7 +2888,9 @@ class ChromiumManager {
         collectedDom.push(...mainFrameRes.domClickables);
       }
 
-      const childFrames = allFrames.filter((f) => f !== page.mainFrame());
+      const childFrames = allFrames.filter(
+        (f) => f !== page.mainFrame() && !f.isDetached() && !this.isNoisyAdFrameUrl(f.url())
+      );
       if (childFrames.length > 0 && collectedDom.length < 120) {
         const childDomArrays = await Promise.all(
           childFrames.slice(0, 12).map(async (frame) => {
@@ -2416,6 +3057,7 @@ class ChromiumManager {
 
   private isNoisyAdFrameUrl(rawUrl: string): boolean {
     if (!rawUrl || rawUrl === 'about:blank') return true;
+    if (/^(?:chrome|chrome-error|devtools|javascript):/i.test(rawUrl)) return true;
     return /doubleclick\.net|googlesyndication\.com|amazon-adsystem\.com|criteo\.|taboola\.|outbrain\.|adnxs\.com|adsafeprotected\.com|scorecardresearch\.com|googletagmanager\.com|google-analytics\.com|facebook\.com\/tr|bat\.bing\.com|rubiconproject\.com|pubmatic\.com|casalemedia\.com|openx\.net/i.test(
       rawUrl
     );
@@ -2465,6 +3107,7 @@ class ChromiumManager {
     };
     hasCanvas: boolean;
     hasWorkspaceCanvas: boolean;
+    uiProfile: UiProfile;
     focusedElement: FocusedElementInfo | null;
     quickDomSig: string;
     pageScrollYVal: number;
@@ -2677,7 +3320,11 @@ class ChromiumManager {
             const mel = modalCandidates[m] as HTMLElement;
             if (mel.closest && mel.closest('[aria-hidden="true"], [inert]')) continue;
             const mcs = window.getComputedStyle(mel);
-            if (!mcs || mcs.display === 'none' || mcs.visibility === 'hidden' || Number(mcs.opacity) <= 0) continue;
+            if (!mcs || mcs.display === 'none' || mcs.visibility === 'hidden' || Number(mcs.opacity) <= 0 || mcs.pointerEvents === 'none') continue;
+            const hasModalContent =
+              ((mel.textContent || '').trim().length > 0) ||
+              Boolean(mel.querySelector('a, button, input, select, textarea, [role], [contenteditable]'));
+            if (!hasModalContent) continue;
             const mr = mel.getBoundingClientRect();
             const mVisW = Math.min(docVw, mr.right) - Math.max(0, mr.left);
             const mVisH = Math.min(docVh, mr.bottom) - Math.max(0, mr.top);
@@ -2695,45 +3342,43 @@ class ChromiumManager {
             const vpArea = Math.max(1, docVw * docVh);
             const centerHit = document.elementFromPoint(Math.round(docVw / 2), Math.round(docVh / 2));
             const centerBlocked = Boolean(centerHit && (centerHit === activeModalEl || activeModalEl.contains(centerHit)));
-            if (activeModalArea >= vpArea * 0.55) {
+            const mr = activeModalRect;
+            const outsidePts: Array<[number, number]> = [];
+            if (mr.right < docVw - 40) outsidePts.push([Math.round((mr.right + docVw) / 2), Math.round(docVh / 2)]);
+            if (mr.left > 40) outsidePts.push([Math.round(mr.left / 2), Math.round(docVh / 2)]);
+            if (mr.bottom < docVh - 40) outsidePts.push([Math.round(docVw / 2), Math.round((mr.bottom + docVh) / 2)]);
+            if (mr.top > 40) outsidePts.push([Math.round(docVw / 2), Math.round(mr.top / 2)]);
+            let outsidePageHits = 0;
+            let outsideBackdropHits = 0;
+            for (let op = 0; op < outsidePts.length; op++) {
+              const hit = document.elementFromPoint(outsidePts[op][0], outsidePts[op][1]) as HTMLElement | null;
+              if (!hit) continue;
+              if (hit === activeModalEl || activeModalEl.contains(hit) || hit.tagName === 'DIALOG') {
+                outsideBackdropHits++;
+                continue;
+              }
+              const hr = hit.getBoundingClientRect();
+              const hcs = window.getComputedStyle(hit);
+              const looksLikeFullBackdrop =
+                hit !== body &&
+                hit !== document.documentElement &&
+                hr.width >= docVw * 0.78 &&
+                hr.height >= docVh * 0.78 &&
+                (hcs.position === 'fixed' || hcs.position === 'absolute') &&
+                hit.childElementCount <= 1;
+              if (looksLikeFullBackdrop) {
+                outsideBackdropHits++;
+              } else {
+                outsidePageHits++;
+              }
+            }
+            if (outsidePageHits > 0 && activeModalArea < vpArea * 0.85) {
+              // Side-peek drawers / non-blocking overlays leave the rest of the workspace interactive
+              isBlockingModal = false;
+            } else if (activeModalArea >= vpArea * 0.55) {
               isBlockingModal = true;
             } else {
-              // Probe sample points outside the dialog rect: if they hit normal main-page content (not a backdrop overlay/dialog), this dialog/drawer is NON-BLOCKING (e.g. a sidebar filter panel or cookie banner)
-              const mr = activeModalRect;
-              const outsidePts: Array<[number, number]> = [];
-              if (mr.right < docVw - 40) outsidePts.push([Math.round((mr.right + docVw) / 2), Math.round(docVh / 2)]);
-              if (mr.left > 40) outsidePts.push([Math.round(mr.left / 2), Math.round(docVh / 2)]);
-              if (mr.bottom < docVh - 40) outsidePts.push([Math.round(docVw / 2), Math.round((mr.bottom + docVh) / 2)]);
-              if (mr.top > 40) outsidePts.push([Math.round(docVw / 2), Math.round(mr.top / 2)]);
-              let outsidePageHits = 0;
-              let outsideBackdropHits = 0;
-              for (let op = 0; op < outsidePts.length; op++) {
-                const hit = document.elementFromPoint(outsidePts[op][0], outsidePts[op][1]) as HTMLElement | null;
-                if (!hit) continue;
-                if (hit === activeModalEl || activeModalEl.contains(hit) || hit.tagName === 'DIALOG') {
-                  outsideBackdropHits++;
-                  continue;
-                }
-                const hr = hit.getBoundingClientRect();
-                const hcs = window.getComputedStyle(hit);
-                const looksLikeFullBackdrop =
-                  hit !== body &&
-                  hit !== document.documentElement &&
-                  hr.width >= docVw * 0.78 &&
-                  hr.height >= docVh * 0.78 &&
-                  (hcs.position === 'fixed' || hcs.position === 'absolute') &&
-                  hit.childElementCount <= 1;
-                if (looksLikeFullBackdrop) {
-                  outsideBackdropHits++;
-                } else {
-                  outsidePageHits++;
-                }
-              }
-              if (outsidePageHits > 0) {
-                isBlockingModal = false;
-              } else {
-                isBlockingModal = centerBlocked || outsideBackdropHits > 0 || activeModalEl.tagName === 'DIALOG' || activeModalEl.getAttribute('aria-modal') === 'true';
-              }
+              isBlockingModal = centerBlocked || outsideBackdropHits > 0 || activeModalEl.tagName === 'DIALOG' || activeModalEl.getAttribute('aria-modal') === 'true';
             }
             if (!isBlockingModal) {
               activeModalEl = null;
@@ -2807,8 +3452,8 @@ class ChromiumManager {
           }
 
           // Collect walk roots cleanly:
-          // - When blocking modal is open: only open popups + modal
-          // - When non-blocking dialog/drawer is open: include BOTH the drawer/popups AND the full page body!
+          // - When blocking modal is open: only open popups/portals + modal
+          // - Otherwise: include BOTH floating portal overlays/menus AND the full page body (with LIFO walking overlays FIRST)
           const walkRoots: Array<{
             node: Node;
             depth: number;
@@ -2816,68 +3461,60 @@ class ChromiumManager {
             cB: number;
             cL: number;
             cR: number;
+            pT: number;
+            pB: number;
+            pL: number;
+            pR: number;
             inModal: boolean;
             suppressed: string;
             inTextRoot: boolean;
             skipUi: boolean;
             inChrome: boolean;
+            inHoverReveal: boolean;
+            hasInteractiveAncestor: boolean;
           }> = [];
+          const portalRootSet = new Set<Element>();
+          if (activeModalEl) portalRootSet.add(activeModalEl);
 
-          if (activeModalEl) {
-            if (!isBlockingModal && body) {
-              // Push body FIRST so LIFO stack pops activeModalEl & popups first, then body (skipping activeModalEl inside body)
-              walkRoots.push({
-                node: body,
-                depth: 0,
-                cT: 0,
-                cB: docVh,
-                cL: 0,
-                cR: docVw,
-                inModal: false,
-                suppressed: '',
-                inTextRoot: Boolean(wantText && (!textRoot || textRoot === body || textRoot === document.documentElement)),
-                skipUi: false,
-                inChrome: false,
-              });
-            }
-            const extraPopups = document.querySelectorAll('[role="menu"], [role="listbox"], dialog[open], [role="dialog"], [aria-modal="true"]');
-            for (let p = extraPopups.length - 1; p >= 0; p--) {
-              const pel = extraPopups[p] as HTMLElement;
-              if (pel === activeModalEl || activeModalEl.contains(pel)) continue;
-              if (pel.closest && pel.closest('[aria-hidden="true"], [inert]')) continue;
-              const pcs = window.getComputedStyle(pel);
-              if (!pcs || pcs.display === 'none' || pcs.visibility === 'hidden' || Number(pcs.opacity) <= 0) continue;
-              const pr = pel.getBoundingClientRect();
-              if (pr.width >= 20 && pr.height >= 16 && pr.bottom > 0 && pr.top < docVh && pr.right > 0 && pr.left < docVw) {
-                walkRoots.push({
-                  node: pel,
-                  depth: 0,
-                  cT: 0,
-                  cB: docVh,
-                  cL: 0,
-                  cR: docVw,
-                  inModal: true,
-                  suppressed: '',
-                  inTextRoot: false,
-                  skipUi: false,
-                  inChrome: !isBlockingModal,
-                });
+          const PORTAL_OVERLAY_SEL =
+            '[role="menu"], [role="listbox"], dialog[open], [role="dialog"], [aria-modal="true"], ' +
+            '.notion-overlay-container > div, [data-radix-popper-content-wrapper], [data-floating-ui-portal] > div, ' +
+            '.MuiPopover-root > .MuiPaper-root, .ant-popover:not(.ant-popover-hidden), .tippy-box';
+          const portalNodes = document.querySelectorAll(PORTAL_OVERLAY_SEL);
+          const extraPortalRoots: HTMLElement[] = [];
+          let portalOverlayHints = 0;
+          for (let p = portalNodes.length - 1; p >= 0; p--) {
+            const pel = portalNodes[p] as HTMLElement;
+            if (activeModalEl && (pel === activeModalEl || activeModalEl.contains(pel))) continue;
+            if (pel.closest && pel.closest('[aria-hidden="true"], [inert]')) continue;
+            const pcs = window.getComputedStyle(pel);
+            if (!pcs || pcs.display === 'none' || pcs.visibility === 'hidden' || Number(pcs.opacity) <= 0 || pcs.pointerEvents === 'none') continue;
+            const pr = pel.getBoundingClientRect();
+            const isRoleMenu = pel.getAttribute('role') === 'menu' || pel.getAttribute('role') === 'listbox';
+            const minW = isRoleMenu ? 20 : 80;
+            const minH = isRoleMenu ? 16 : 36;
+            if (pr.width >= minW && pr.height >= minH && pr.bottom > 0 && pr.top < docVh && pr.right > 0 && pr.left < docVw) {
+              const hasContent =
+                ((pel.textContent || '').trim().length > 0) ||
+                Boolean(pel.querySelector('a, button, input, textarea, [role], [contenteditable]'));
+              if (!hasContent) continue;
+              let nestedInsideQueued = false;
+              for (let q = 0; q < extraPortalRoots.length; q++) {
+                if (extraPortalRoots[q].contains(pel)) {
+                  nestedInsideQueued = true;
+                  break;
+                }
               }
+              if (nestedInsideQueued) continue;
+              extraPortalRoots.push(pel);
+              portalRootSet.add(pel);
+              portalOverlayHints++;
             }
-            walkRoots.push({
-              node: activeModalEl,
-              depth: 0,
-              cT: 0,
-              cB: docVh,
-              cL: 0,
-              cR: docVw,
-              inModal: true,
-              suppressed: '',
-              inTextRoot: Boolean(wantText && isBlockingModal),
-              skipUi: false,
-              inChrome: !isBlockingModal,
-            });
-          } else if (body) {
+          }
+          if (activeModalEl && !isBlockingModal) portalOverlayHints++;
+
+          if (body && (!activeModalEl || !isBlockingModal)) {
+            // Push body FIRST so LIFO stack pops activeModalEl & portal overlays first, then body
             walkRoots.push({
               node: body,
               depth: 0,
@@ -2885,11 +3522,61 @@ class ChromiumManager {
               cB: docVh,
               cL: 0,
               cR: docVw,
+              pT: 0,
+              pB: docVh,
+              pL: 0,
+              pR: docVw,
               inModal: false,
               suppressed: '',
               inTextRoot: Boolean(wantText && (!textRoot || textRoot === body || textRoot === document.documentElement)),
               skipUi: false,
               inChrome: false,
+              inHoverReveal: false,
+              hasInteractiveAncestor: false,
+            });
+          }
+
+          for (let ep = 0; ep < extraPortalRoots.length; ep++) {
+            walkRoots.push({
+              node: extraPortalRoots[ep],
+              depth: 0,
+              cT: 0,
+              cB: docVh,
+              cL: 0,
+              cR: docVw,
+              pT: 0,
+              pB: docVh,
+              pL: 0,
+              pR: docVw,
+              inModal: true,
+              suppressed: '',
+              inTextRoot: false,
+              skipUi: false,
+              inChrome: !isBlockingModal,
+              inHoverReveal: false,
+              hasInteractiveAncestor: false,
+            });
+          }
+
+          if (activeModalEl) {
+            walkRoots.push({
+              node: activeModalEl,
+              depth: 0,
+              cT: 0,
+              cB: docVh,
+              cL: 0,
+              cR: docVw,
+              pT: 0,
+              pB: docVh,
+              pL: 0,
+              pR: docVw,
+              inModal: true,
+              suppressed: '',
+              inTextRoot: Boolean(wantText && isBlockingModal),
+              skipUi: false,
+              inChrome: !isBlockingModal,
+              inHoverReveal: false,
+              hasInteractiveAncestor: false,
             });
           }
 
@@ -2967,7 +3654,6 @@ class ChromiumManager {
           const LEAF_INTERACTIVE_ROLES: Record<string, number> = {
             button: 1,
             link: 1,
-            textbox: 1,
             searchbox: 1,
             checkbox: 1,
             radio: 1,
@@ -3025,6 +3711,8 @@ class ChromiumManager {
                 priority: number;
                 isCanvas?: boolean;
                 area: number;
+                inModal?: boolean;
+                inSidebar?: boolean;
                 extras: string[];
               }
             | {
@@ -3034,13 +3722,15 @@ class ChromiumManager {
               }
           > = [];
 
-          const seenCenters: Array<{ x: number; y: number; nameLower: string; priority: number; entryIdx: number }> = [];
-          const MAX_VIEWPORT_ELS = isMain ? 240 : 75;
-          const RESERVED_WORKSPACE_SLOTS = isMain ? 25 : 0;
+          const seenCenters: Array<{ x: number; y: number; el: Element; nameLower: string; priority: number; entryIdx: number }> = [];
+          const MAX_VIEWPORT_ELS = isMain ? 320 : 90;
+          const RESERVED_WORKSPACE_SLOTS = isMain ? 30 : 0;
           const GENERAL_VIEWPORT_CAP = MAX_VIEWPORT_ELS - RESERVED_WORKSPACE_SLOTS;
-          const MAX_CHROME_INTERACTIVE = isMain ? 78 : 75;
-          const MAX_FRAME_ENTRIES = isMain ? 400 : 100;
+          const MAX_CHROME_INTERACTIVE = isMain ? 120 : 90;
+          const MAX_FRAME_ENTRIES = isMain ? 520 : 140;
           let emittedInteractive = 0;
+          let hoverRevealEmitted = 0;
+          const MAX_HOVER_REVEAL = isMain ? 60 : 20;
           let chromeInteractive = 0;
           const overflowChromeEntries: typeof entries = [];
           let textLineCount = 0;
@@ -3052,6 +3742,96 @@ class ChromiumManager {
           const seenOffBelow = new Set<string>();
           let hasCanvas = false;
           let hasWorkspaceCanvas = false;
+          let canvasCount = 0;
+          let maxCanvasArea = 0;
+          let maxCanvasRect: { x: number; y: number; width: number; height: number } | null = null;
+          let canvasCursor = '';
+          let largeSvgChartCount = 0;
+          let gridRoleCount = 0;
+          let formulaNameHints = 0;
+          let largestContentEditableArea = 0;
+          let contentEditableCount = 0;
+          let blockEditorHints = 0;
+          if (document.querySelectorAll('[data-block-id]').length >= 3) blockEditorHints += 2;
+          if (document.querySelector('.ProseMirror, [data-slate-editor="true"], [data-lexical-editor="true"], .notion-page-content, .bn-editor')) {
+            blockEditorHints += 2;
+          }
+          let saasViewHints = 0;
+          let sidebarSplitDetected = false;
+          if (isMain && docVw >= 900) {
+            const sideNodes = document.querySelectorAll('aside, nav, [role="tree"], [class*="sidebar" i], [id*="sidebar" i], .notion-sidebar');
+            for (let si = 0; si < sideNodes.length && si < 12; si++) {
+              const sEl = sideNodes[si] as HTMLElement;
+              const sr = sEl.getBoundingClientRect();
+              if (sr.width >= 120 && sr.width <= 370 && sr.height >= 260 && sr.left <= 60 && sEl.querySelectorAll('a, button, [role="treeitem"], [role="button"]').length >= 3) {
+                sidebarSplitDetected = true;
+                break;
+              }
+            }
+          }
+          const tableCols: Array<{ left: number; right: number; bottom: number; label: string; tableRoot: HTMLElement | null }> = [];
+          if (isMain) {
+            const colNodes = document.querySelectorAll('[role="columnheader"], thead th, .notion-table-view-header-cell');
+            for (let ci = 0; ci < colNodes.length && ci < 40; ci++) {
+              const cel = colNodes[ci] as HTMLElement;
+              const cr = cel.getBoundingClientRect();
+              if (cr.width >= 20 && cr.height >= 12 && cr.bottom > 0 && cr.top < docVh) {
+                const clbl = fn.sanitize(cel.getAttribute('aria-label') || cel.textContent || '', 36);
+                if (clbl && !/^(?:property|column|header|select\s+all)$/i.test(clbl)) {
+                  const tRoot = cel.closest('[role="grid"], [role="table"], table, .notion-table-view, .notion-collection-view-body') as HTMLElement | null;
+                  tableCols.push({ left: cr.left, right: cr.right, bottom: cr.bottom, label: clbl, tableRoot: tRoot });
+                }
+              }
+            }
+            if (tableCols.length === 0) {
+              const samplePropCells = document.querySelectorAll('[aria-label="property value"]');
+              for (let pi = 0; pi < samplePropCells.length && pi < 12; pi++) {
+                const pEl = samplePropCells[pi] as HTMLElement;
+                const pr = pEl.getBoundingClientRect();
+                if (pr.width < 20 || pr.height < 10 || pr.top < 30 || pr.bottom > docVh) continue;
+                const probeX = Math.max(1, Math.min(docVw - 1, Math.round(pr.left + Math.min(pr.width * 0.5, 40))));
+                for (const dy of [18, 34, 52]) {
+                  const probeY = Math.round(pr.top - dy);
+                  if (probeY < 2) continue;
+                  const hit = document.elementFromPoint(probeX, probeY) as HTMLElement | null;
+                  if (!hit) continue;
+                  let rowCand: HTMLElement | null = hit;
+                  for (let up = 0; up < 5 && rowCand && rowCand !== body; up++) {
+                    if (rowCand.childElementCount >= 2) {
+                      const rr = rowCand.getBoundingClientRect();
+                      if (rr.width >= 240 && rr.height >= 18 && rr.height <= 64 && rr.bottom <= pr.top + 8) {
+                        let tRoot: HTMLElement | null =
+                          (rowCand.closest('[role="grid"], [role="table"], table, .notion-table-view, .notion-collection-view, .notion-collection-view-body') as HTMLElement | null) ||
+                          (rowCand.parentElement && rowCand.parentElement !== body ? rowCand.parentElement : null);
+                        while (tRoot && tRoot !== body && !tRoot.contains(pEl)) {
+                          tRoot = tRoot.parentElement;
+                        }
+                        if (tRoot === body) tRoot = null;
+                        for (let kc = 0; kc < rowCand.children.length && kc < 30; kc++) {
+                          const hc = rowCand.children[kc] as HTMLElement;
+                          const hr = hc.getBoundingClientRect();
+                          if (hr.width >= 24 && hr.height >= 12) {
+                            const hlbl = fn.sanitize(hc.getAttribute('aria-label') || hc.textContent || '', 36);
+                            if (hlbl && !/^(?:property|property\s+value|column|header|select\s+all|\+|new)$/i.test(hlbl)) {
+                              tableCols.push({ left: hr.left, right: hr.right, bottom: hr.bottom, label: hlbl, tableRoot: tRoot });
+                            }
+                          }
+                        }
+                        break;
+                      }
+                    }
+                    rowCand = rowCand.parentElement;
+                  }
+                  if (tableCols.length > 0) break;
+                }
+                if (tableCols.length > 0) break;
+              }
+            }
+          }
+          let richToolbarHints = 0;
+          let drawingToolHints = 0;
+          let zoomPercentHints = 0;
+          let filterControlHints = 0;
           let visibleIframeCount = 0;
           let visitedElements = 0;
           const collectedHrefs: string[] = [];
@@ -3075,8 +3855,9 @@ class ChromiumManager {
           };
 
           fn.getAccessibleName = (el: HTMLElement, role: string, isSubmitBtn: boolean): string => {
-            const aria = el.getAttribute('aria-label');
-            if (aria && aria.trim()) return fn.sanitize(aria, 100);
+            const rawAria = (el.getAttribute('aria-label') || '').trim();
+            const isGenericPlaceholderAria = /^(?:property\s+value|cell|checkbox|radio|switch|button|icon(?:\s+button)?|empty|value)$/i.test(rawAria);
+            if (rawAria && !isGenericPlaceholderAria) return fn.sanitize(rawAria, 100);
 
             const labelledBy = fn.getLabelledByText(el);
             if (labelledBy) return fn.sanitize(labelledBy, 100);
@@ -3118,9 +3899,9 @@ class ChromiumManager {
             const ph = el.getAttribute('placeholder');
             let txt = el.textContent || '';
             if ((!txt || !txt.trim()) && el.childElementCount > 0) {
-              const altImg = el.querySelector('img[alt], [aria-label]');
+              const altImg = el.querySelector('img[alt], [aria-label], [title]');
               if (altImg) {
-                txt = altImg.getAttribute('alt') || altImg.getAttribute('aria-label') || '';
+                txt = altImg.getAttribute('alt') || altImg.getAttribute('aria-label') || altImg.getAttribute('title') || '';
               } else {
                 const svgTitle = el.querySelector('svg title');
                 if (svgTitle && svgTitle.textContent) txt = svgTitle.textContent;
@@ -3129,9 +3910,53 @@ class ChromiumManager {
             if (txt && txt.trim()) return fn.sanitize(txt, 100);
             if (ph && ph.trim()) return fn.sanitize(ph, 100);
             if (title && title.trim()) return fn.sanitize(title, 100);
-            const dataTooltip = el.getAttribute('data-tooltip') || el.getAttribute('data-original-title');
+            const dataTooltip =
+              el.getAttribute('data-tooltip') ||
+              el.getAttribute('data-original-title') ||
+              el.getAttribute('data-tooltip-content') ||
+              el.getAttribute('data-tip') ||
+              el.getAttribute('data-label') ||
+              el.getAttribute('aria-description');
             if (dataTooltip && dataTooltip.trim()) return fn.sanitize(dataTooltip, 100);
-            return '';
+            const descIds = (el.getAttribute('aria-describedby') || '').trim();
+            if (descIds) {
+              const root = el.getRootNode ? (el.getRootNode() as Document | ShadowRoot) : document;
+              for (const did of descIds.split(/\s+/)) {
+                const dEl = (root && typeof (root as ShadowRoot).getElementById === 'function' ? (root as ShadowRoot).getElementById(did) : null) || document.getElementById(did);
+                if (dEl && dEl.textContent && dEl.textContent.trim()) {
+                  return fn.sanitize(dEl.textContent, 100);
+                }
+              }
+            }
+            if (el.parentElement && el.parentElement.childElementCount <= 2) {
+              const pTip = el.parentElement.getAttribute('title') || el.parentElement.getAttribute('data-tooltip') || el.parentElement.getAttribute('aria-label');
+              if (pTip && pTip.trim() && !/^(?:property\s+value|cell|checkbox|button|icon)$/i.test(pTip.trim())) {
+                return fn.sanitize(pTip, 100);
+              }
+            }
+            const svgEl = el.querySelector?.('svg');
+            const svgUseHref = svgEl?.querySelector?.('use')?.getAttribute('href') || svgEl?.querySelector?.('use')?.getAttribute('xlink:href') || '';
+            const iconHintSrc =
+              el.getAttribute('data-testid') ||
+              el.getAttribute('data-icon') ||
+              el.getAttribute('name') ||
+              svgEl?.getAttribute('data-icon') ||
+              svgEl?.getAttribute('aria-label') ||
+              svgEl?.getAttribute('name') ||
+              (svgUseHref ? svgUseHref.split('#').pop() || '' : '') ||
+              (typeof svgEl?.getAttribute('class') === 'string' ? svgEl.getAttribute('class') : '') ||
+              '';
+            if (iconHintSrc) {
+              const cleanedHint = iconHintSrc
+                .replace(/\b(?:lucide|icon|svg|btn|button|notion|inline|flex|block|w-\d+|h-\d+|text-\w+)\b/gi, ' ')
+                .replace(/[-_]+/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+              if (cleanedHint && cleanedHint.length >= 2 && cleanedHint.length <= 45 && !/^[0-9a-f]{6,}$/i.test(cleanedHint)) {
+                return fn.sanitize(cleanedHint, 60);
+              }
+            }
+            return rawAria ? fn.sanitize(rawAria, 100) : '';
           };
 
           fn.isElementUnoccluded = (
@@ -3140,7 +3965,8 @@ class ChromiumManager {
             cT: number,
             cB: number,
             cL: number,
-            cR: number
+            cR: number,
+            allowHoverFallthrough = false
           ): { ok: boolean; cx: number; cy: number } => {
             const visL = Math.max(0, cL, r.left);
             const visR = Math.min(docVw, cR, r.right);
@@ -3151,17 +3977,20 @@ class ChromiumManager {
             const lcX = Math.max(1, Math.min(docVw - 1, Math.round((visL + visR) / 2)));
             const lcY = Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)));
             const visW = visR - visL;
-            const sampleXs = [
-              lcX,
-              Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.25))),
-              Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.75))),
+            const visH = visB - visT;
+            const probePts: Array<[number, number]> = [
+              [lcX, lcY],
+              [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.25))), lcY],
+              [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.75))), lcY],
+              [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.25)))],
+              [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.75)))],
             ];
             const rootNode = el.getRootNode ? (el.getRootNode() as Document | ShadowRoot) : document;
             const elArea = Math.max(1, r.width * r.height);
 
-            for (let s = 0; s < sampleXs.length; s++) {
-              const sx = sampleXs[s];
-              const sy = lcY;
+            for (let s = 0; s < probePts.length; s++) {
+              const sx = probePts[s][0];
+              const sy = probePts[s][1];
               let hit: Element | null = null;
               try {
                 hit =
@@ -3178,11 +4007,39 @@ class ChromiumManager {
               } else if (hitLabel && (hitLabel.control === el || (el.id && hitLabel.getAttribute('for') === el.id))) {
                 ok = true;
               } else if (hit.contains(el)) {
-                const hr = hit.getBoundingClientRect();
-                ok = hr.width * hr.height <= elArea * 2.5 && hr.width <= r.width * 1.8 + 24 && hr.height <= r.height * 1.8 + 24;
+                if (allowHoverFallthrough) {
+                  ok = true;
+                } else {
+                  const hr = hit.getBoundingClientRect();
+                  ok = hr.width * hr.height <= elArea * 2.8 && hr.width <= r.width * 2.0 + 28 && hr.height <= r.height * 2.0 + 28;
+                }
               } else if (el.parentElement && el.parentElement.contains(hit)) {
-                const pr = el.parentElement.getBoundingClientRect();
-                ok = pr.width <= r.width * 1.8 + 24 && pr.height <= r.height * 1.8 + 24;
+                if (allowHoverFallthrough) {
+                  ok = true;
+                } else {
+                  const pr = el.parentElement.getBoundingClientRect();
+                  ok = pr.width <= r.width * 2.0 + 28 && pr.height <= r.height * 2.0 + 28;
+                }
+              } else if (allowHoverFallthrough) {
+                const hitOverlay: Element | null =
+                  typeof hit.closest === 'function'
+                    ? hit.closest(
+                        '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], .notion-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .ant-popover, .tippy-box'
+                      )
+                    : null;
+                if (!hitOverlay || hitOverlay.contains(el)) {
+                  let anc: HTMLElement | null = el.parentElement;
+                  for (let up = 0; up < 4 && anc && anc !== body && anc !== document.documentElement; up++) {
+                    if (anc.contains(hit)) {
+                      const ar = anc.getBoundingClientRect();
+                      if (ar.height <= 260 && ar.width <= docVw * 0.96) {
+                        ok = true;
+                      }
+                      break;
+                    }
+                    anc = anc.parentElement;
+                  }
+                }
               }
 
               if (ok) {
@@ -3214,7 +4071,8 @@ class ChromiumManager {
           };
           const BLOCK_SEL =
             'p, div, li, h1, h2, h3, h4, h5, h6, tr, section, article, header, footer, blockquote, pre, dd, dt, summary, figcaption, main, aside';
-          const INTERACTIVE_DESC_SEL = 'a, button, input, select, textarea, [role="button"], [role="link"], [role="textbox"]';
+          const INTERACTIVE_DESC_SEL =
+            'a, button, input, select, textarea, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="menuitem"], [contenteditable="true"], [contenteditable="plaintext-only"], [tabindex="0"]';
 
           let aboveChars = 0;
           let inViewportText = '';
@@ -3239,7 +4097,7 @@ class ChromiumManager {
           const OFFSCREEN_INT_SEL = 'a[href],button,input:not([type="hidden"]),select,textarea,[role="button"],[role="link"]';
 
           const dfsStack = [...walkRoots];
-          while (dfsStack.length > 0 && visitedElements < 14000) {
+          while (dfsStack.length > 0 && visitedElements < 45000) {
             const cur = dfsStack.pop()!;
             const node = cur.node;
 
@@ -3254,11 +4112,17 @@ class ChromiumManager {
                   cB: cur.cB,
                   cL: cur.cL,
                   cR: cur.cR,
+                  pT: cur.pT,
+                  pB: cur.pB,
+                  pL: cur.pL,
+                  pR: cur.pR,
                   inModal: cur.inModal,
                   suppressed: cur.suppressed,
                   inTextRoot: cur.inTextRoot,
                   skipUi: cur.skipUi,
                   inChrome: cur.inChrome,
+                  inHoverReveal: cur.inHoverReveal,
+                  hasInteractiveAncestor: cur.hasInteractiveAncestor,
                 });
               }
               continue;
@@ -3380,15 +4244,15 @@ class ChromiumManager {
 
             if (node.nodeType !== 1) continue;
             const el = node as HTMLElement;
-            // Avoid duplicating non-blocking modal subtree when walking document.body
-            if (!isBlockingModal && activeModalEl && !cur.inModal && el === activeModalEl) continue;
+            // Avoid duplicating modal/portal subtrees when walking document.body
+            if (!cur.inModal && portalRootSet.has(el)) continue;
             const tag = el.tagName;
             if (!tag || SKIP_TAGS[tag] || SVG_INNER[tag]) continue;
 
             visitedElements++;
 
             if ((el as any).hidden === true || el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) continue;
-            if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) continue;
+            if (el.style && el.style.display === 'none') continue;
 
             const isCanvas = tag === 'CANVAS';
             const tagLower = tag.toLowerCase();
@@ -3399,12 +4263,51 @@ class ChromiumManager {
 
             const cs = window.getComputedStyle(el);
             if (!cs || cs.display === 'none') continue;
-            // Hidden visibility skips element unless a visible descendant exists (rare), opacity 0 skips whole subtree except custom styled <input>
             const selfOpacityZero = Number(cs.opacity) <= 0;
-            if (selfOpacityZero && !isInputTag) continue;
             const selfVisHidden = cs.visibility === 'hidden' || cs.visibility === 'collapse';
 
             let rectCache: DOMRect | null = null;
+            const isHoverHiddenNode = cur.inHoverReveal || ((selfOpacityZero || selfVisHidden) && !isInputTag);
+            if ((selfOpacityZero || selfVisHidden) && !isInputTag) {
+              // Skip closed overlays, dropdowns, tooltips, modals, tabpanels, .sr-only, and large backdrops;
+              // allow compact row/block hover-reveal containers so their interactive buttons surface directly in AXT.
+              const hidStateClosed =
+                el.getAttribute('data-state') === 'closed' ||
+                el.getAttribute('data-open') === 'false' ||
+                tag === 'DIALOG' ||
+                roleAttr === 'menu' ||
+                roleAttr === 'listbox' ||
+                roleAttr === 'dialog' ||
+                roleAttr === 'alertdialog' ||
+                roleAttr === 'tooltip' ||
+                roleAttr === 'tabpanel' ||
+                el.getAttribute('aria-modal') === 'true';
+              if (hidStateClosed) continue;
+
+              const hidClsId = `${typeof el.className === 'string' ? el.className : ''} ${el.id || ''}`;
+              if (/\b(?:tooltip|popover|dropdown-?menu|context-?menu|modal|dialog|drawer|backdrop|toast|snackbar|tippy)\b/i.test(hidClsId)) {
+                continue;
+              }
+              if (cs.clip === 'rect(0px, 0px, 0px, 0px)' || (cs.clipPath && cs.clipPath.includes('inset(50%)'))) {
+                continue;
+              }
+              if (cs.display !== 'contents') {
+                const hr = (rectCache = el.getBoundingClientRect());
+                const isCompactBarOrRail = hr.height <= 260 || (hr.width <= 140 && hr.height <= docVh * 0.85);
+                if (
+                  hr.width < 6 ||
+                  hr.height < 6 ||
+                  hr.width > docVw * 0.8 ||
+                  !isCompactBarOrRail ||
+                  hr.bottom <= Math.min(cur.cT, cur.pT) + 1 ||
+                  hr.top >= Math.max(cur.cB, cur.pB) - 1 ||
+                  hr.right <= Math.min(cur.cL, cur.pL) + 1 ||
+                  hr.left >= Math.max(cur.cR, cur.pR) - 1
+                ) {
+                  continue;
+                }
+              }
+            }
             if (
               PRUNE_CONTAINER_TAGS[tag] &&
               !cur.inModal &&
@@ -3416,7 +4319,7 @@ class ChromiumManager {
             ) {
               const pr = (rectCache = el.getBoundingClientRect());
               if (pr.height >= 24 && pr.width > 0) {
-                if (pr.bottom <= cur.cT - 80) {
+                if (pr.bottom <= cur.cT - 120) {
                   offscreenAboveCount += el.querySelectorAll(OFFSCREEN_INT_SEL).length;
                   if (wantText && cur.inTextRoot) {
                     aboveChars += Math.min(2500, (el.textContent || '').trim().length);
@@ -3424,7 +4327,7 @@ class ChromiumManager {
                   continue;
                 }
                 if (
-                  pr.top >= cur.cB + 80 &&
+                  pr.top >= cur.cB + 120 &&
                   offscreenBelowSamples.length >= 6 &&
                   (!wantText || !cur.inTextRoot || remainingBelowChars >= 4000 || inViewportText.length + belowViewportText.length >= MAX_WINDOW_CHARS)
                 ) {
@@ -3437,7 +4340,7 @@ class ChromiumManager {
               }
             }
 
-            if (isMain && tag === 'IFRAME' && !selfVisHidden && cs.pointerEvents !== 'none') {
+            if (isMain && tag === 'IFRAME' && !selfVisHidden && !isHoverHiddenNode && cs.pointerEvents !== 'none') {
               const er = rectCache || (rectCache = el.getBoundingClientRect());
               if (
                 er.width >= 50 &&
@@ -3451,11 +4354,15 @@ class ChromiumManager {
               }
             }
 
-            // Update overflow clip bounds top-down (O(1) per level instead of ancestor walk!)
+            // Update overflow clip bounds top-down (separate flow clip vs positioned clip so CSS position:absolute escapes static overflow:hidden!)
             let nT = cur.cT;
             let nB = cur.cB;
             let nL = cur.cL;
             let nR = cur.cR;
+            let npT = cur.pT;
+            let npB = cur.pB;
+            let npL = cur.pL;
+            let npR = cur.pR;
             let nInModal = cur.inModal || tag === 'DIALOG' || roleAttr === 'dialog' || roleAttr === 'alertdialog' || el.getAttribute('aria-modal') === 'true';
 
             if (cs.position === 'fixed') {
@@ -3463,6 +4370,10 @@ class ChromiumManager {
               nB = docVh;
               nL = 0;
               nR = docVw;
+              npT = 0;
+              npB = docVh;
+              npL = 0;
+              npR = docVw;
             }
 
             if (el !== document.documentElement && el !== body) {
@@ -3476,10 +4387,18 @@ class ChromiumManager {
                 if (clipsY) {
                   nT = Math.max(nT, er.top);
                   nB = Math.min(nB, er.bottom);
+                  if (cs.position !== 'static' || oy === 'clip') {
+                    npT = Math.max(npT, er.top);
+                    npB = Math.min(npB, er.bottom);
+                  }
                 }
                 if (clipsX) {
                   nL = Math.max(nL, er.left);
                   nR = Math.min(nR, er.right);
+                  if (cs.position !== 'static' || ox === 'clip') {
+                    npL = Math.max(npL, er.left);
+                    npR = Math.min(npR, er.right);
+                  }
                 }
               }
 
@@ -3487,6 +4406,7 @@ class ChromiumManager {
               if (
                 !cur.skipUi &&
                 !selfVisHidden &&
+                !isHoverHiddenNode &&
                 rawPanes.length < 16 &&
                 (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
                 (CONTAINER_SCROLL_TAGS[tag] || el.clientHeight >= 60) &&
@@ -3568,8 +4488,10 @@ class ChromiumManager {
             let nextDepth = cur.depth;
             let nextSuppressed = cur.suppressed;
             let skipDescendants = false;
-            const nextInTextRoot = (cur.inTextRoot || el === textRoot) && !TEXT_SKIP[tag];
+            const nextInHoverReveal = cur.inHoverReveal || ((selfOpacityZero || selfVisHidden) && !isInputTag);
+            const nextInTextRoot = !nextInHoverReveal && (cur.inTextRoot || el === textRoot) && !TEXT_SKIP[tag];
             const isSvgRoot = tag === 'SVG';
+            let nextHasInteractiveAncestor = cur.hasInteractiveAncestor;
 
             // Track navigation/header/sidebar chrome so dense menus/filters cannot starve main viewport listings
             let nextInChrome = cur.inChrome;
@@ -3603,7 +4525,7 @@ class ChromiumManager {
             // Classify if element is an interactive control, heading, modal/landmark, or SVG
             const isSubmitBtn = isInputTag && (inputType === 'submit' || inputType === 'button' || inputType === 'reset' || inputType === 'image');
             const isNativeLink = tag === 'A' && (el.hasAttribute('href') || roleAttr === 'link');
-            if (isNativeLink && collectedHrefs.length < 240) {
+            if (isNativeLink && !isHoverHiddenNode && collectedHrefs.length < 240) {
               const rawAnchorHref = (el as HTMLAnchorElement).href || '';
               if (rawAnchorHref && rawAnchorHref.startsWith('http')) {
                 collectedHrefs.push(rawAnchorHref);
@@ -3619,25 +4541,41 @@ class ChromiumManager {
               ((tag === 'AUDIO' || tag === 'VIDEO') && el.hasAttribute('controls'));
 
             if (!cur.skipUi) {
+              const rawCeAttr = el.getAttribute('contenteditable');
+              const hasExplicitCe = rawCeAttr !== null && rawCeAttr.toLowerCase() !== 'false';
               const isContentEditable =
-                (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '' || el.isContentEditable) &&
-                !(el.parentElement && el.parentElement.isContentEditable);
+                hasExplicitCe ||
+                (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable));
 
               const hasAriaRole = Boolean(NATIVE_INTERACTIVE_ROLES[roleAttr]);
               const isGridCellControl =
-                roleAttr === 'gridcell' || roleAttr === 'columnheader' || roleAttr === 'rowheader';
+                roleAttr === 'gridcell' || roleAttr === 'cell' || roleAttr === 'columnheader' || roleAttr === 'rowheader';
               const tabIdxAttr = el.getAttribute('tabindex');
               const hasPositiveOrZeroTab = tabIdxAttr !== null && tabIdxAttr !== '' && Number(tabIdxAttr) >= 0;
               const cls = typeof el.className === 'string' ? el.className : '';
               const hasClickAttr = el.hasAttribute('onclick');
+              const hasAriaTrigger =
+                el.hasAttribute('aria-haspopup') ||
+                el.hasAttribute('aria-expanded') ||
+                (el.hasAttribute('aria-controls') && el.childElementCount <= 8);
+              const isInteractiveRowRole =
+                roleAttr === 'row' && (hasPositiveOrZeroTab || hasClickAttr || cs.cursor === 'pointer' || el.hasAttribute('aria-selected'));
               const isCustomBtnTag = tagLower.includes('button') || tagLower.endsWith('-btn');
               const hasBtnClass = /(?:^|\s|[-_])(?:button|btn|cta|apply|submit)(?:\s|$|[-_])/i.test(cls);
+              const isPointerSkipTag =
+                tag === 'BODY' ||
+                tag === 'HTML' ||
+                tag === 'MAIN' ||
+                tag === 'FORM' ||
+                tag === 'LABEL' ||
+                tag === 'UL' ||
+                tag === 'OL' ||
+                tag === 'TABLE' ||
+                tag === 'TBODY';
               const hasPointer =
                 cs.cursor === 'pointer' &&
-                tag !== 'BODY' &&
-                tag !== 'HTML' &&
-                tag !== 'LABEL' &&
-                el.childElementCount <= 6;
+                !cur.hasInteractiveAncestor &&
+                !isPointerSkipTag;
 
               // Label wrapping/controlling an input: let the nested input handle interactivity unless the input is visually hidden (.sr-only)
               const isLabelEl = tag === 'LABEL' && Boolean((el as HTMLLabelElement).control);
@@ -3645,7 +4583,34 @@ class ChromiumManager {
               let effectiveRole = '';
               let priority = 1;
 
-              if (!selfVisHidden && !isLabelEl && cs.pointerEvents !== 'none') {
+              const allowInteractiveNode = isHoverHiddenNode ? !isLabelEl : !selfVisHidden && !isLabelEl && cs.pointerEvents !== 'none';
+              if (allowInteractiveNode && isHoverHiddenNode) {
+                if (
+                  roleAttr === 'button' ||
+                  roleAttr === 'menuitem' ||
+                  roleAttr === 'menuitemcheckbox' ||
+                  roleAttr === 'menuitemradio' ||
+                  roleAttr === 'switch' ||
+                  roleAttr === 'tab' ||
+                  tag === 'BUTTON' ||
+                  isSubmitBtn ||
+                  isCustomBtnTag ||
+                  hasClickAttr ||
+                  hasAriaTrigger
+                ) {
+                  effectiveRole =
+                    roleAttr === 'menuitem' || roleAttr === 'menuitemcheckbox' || roleAttr === 'menuitemradio' || roleAttr === 'switch' || roleAttr === 'tab'
+                      ? roleAttr
+                      : 'button';
+                  priority = 2;
+                } else if (isNativeLink) {
+                  effectiveRole = 'link';
+                  priority = 2;
+                } else if (isInputTag && (inputType === 'checkbox' || inputType === 'radio')) {
+                  effectiveRole = inputType === 'radio' ? 'radio' : 'checkbox';
+                  priority = 2;
+                }
+              } else if (allowInteractiveNode) {
                 if (isCanvas) {
                   const cr = rectCache || (rectCache = el.getBoundingClientRect());
                   if (cr.width >= 40 && cr.height >= 40) {
@@ -3709,19 +4674,23 @@ class ChromiumManager {
                   effectiveRole = 'textbox';
                   priority = 3;
                 } else if (isGridCellControl) {
-                  effectiveRole = roleAttr;
+                  effectiveRole = roleAttr === 'cell' ? 'gridcell' : roleAttr;
+                  priority = 2;
+                } else if (isInteractiveRowRole) {
+                  effectiveRole = 'button';
+                  priority = 2;
+                } else if (hasAriaTrigger) {
+                  effectiveRole = el.getAttribute('aria-haspopup') === 'listbox' || el.getAttribute('aria-autocomplete') ? 'combobox' : 'button';
                   priority = 2;
                 } else if (hasClickAttr || isCustomBtnTag || hasBtnClass) {
-                  if (el.childElementCount === 0 || !el.querySelector(INTERACTIVE_DESC_SEL)) {
-                    effectiveRole = 'button';
-                    priority = 2;
-                  }
+                  effectiveRole = 'button';
+                  priority = 2;
                 } else if ((hasPointer || hasPositiveOrZeroTab) && !isSvgRoot) {
                   const rr = rectCache || (rectCache = el.getBoundingClientRect());
                   const isHugeWrapper = rr.width > docVw * 0.85 && rr.height > docVh * 0.7;
-                  if (!isHugeWrapper && (el.childElementCount === 0 || !el.querySelector(INTERACTIVE_DESC_SEL))) {
+                  if (!isHugeWrapper) {
                     effectiveRole = 'button';
-                    priority = 1;
+                    priority = hasPositiveOrZeroTab ? 2 : 1;
                   }
                 } else if (isSvgRoot && (hasClickAttr || hasAriaRole || cs.cursor === 'pointer')) {
                   effectiveRole = hasAriaRole ? NATIVE_INTERACTIVE_ROLES[roleAttr] : 'button';
@@ -3745,44 +4714,60 @@ class ChromiumManager {
                 }
               }
 
-              const hasValidSize = r.width >= 4 && r.height >= 4 && !selfOpacityZero || (hitTargetEl !== el && r.width >= 8 && r.height >= 8);
+              const isHoverRevealEl = isHoverHiddenNode && hitTargetEl === el;
+              const useClipT = cs.position === 'absolute' ? npT : nT;
+              const useClipB = cs.position === 'absolute' ? npB : nB;
+              const useClipL = cs.position === 'absolute' ? npL : nL;
+              const useClipR = cs.position === 'absolute' ? npR : nR;
+              const hasValidSize = isHoverRevealEl
+                ? r.width >= 6 && r.height >= 6 && r.width <= 360 && r.height <= 120
+                : (r.width >= 4 && r.height >= 4 && !selfOpacityZero) || (hitTargetEl !== el && r.width >= 8 && r.height >= 8);
               if (hasValidSize) {
                 const gx = r.left + fOffX;
                 const gy = r.top + fOffY;
-                const clippedAbove = r.bottom <= nT + 2 || (isMain && gy + r.height <= 2);
-                const clippedBelow = r.top >= nB - 2 || (isMain && gy >= docVh - 2);
-                const clippedSide = r.right <= nL + 2 || r.left >= nR - 2 || (isMain && (gx + r.width <= 2 || gx >= docVw - 2));
+                const clippedAbove = r.bottom <= useClipT + 2 || (isMain && gy + r.height <= 2);
+                const clippedBelow = r.top >= useClipB - 2 || (isMain && gy >= docVh - 2);
+                const clippedSide = r.right <= useClipL + 2 || r.left >= useClipR - 2 || (isMain && (gx + r.width <= 2 || gx >= docVw - 2));
 
                 if (clippedAbove) {
-                  offscreenAboveCount++;
-                  if (offscreenAboveSamples.length < 4) {
-                    const quickLbl = fn.sanitize(
-                      el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('value') || el.textContent || '',
-                      36
-                    );
-                    const sample = quickLbl ? `${effectiveRole} "${quickLbl}"` : '';
-                    if (sample && !seenOffAbove.has(sample)) {
-                      seenOffAbove.add(sample);
-                      offscreenAboveSamples.push(sample);
+                  if (!isHoverRevealEl) {
+                    offscreenAboveCount++;
+                    if (offscreenAboveSamples.length < 4) {
+                      const quickLbl = fn.sanitize(
+                        el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('value') || el.textContent || '',
+                        36
+                      );
+                      const sample = quickLbl ? `${effectiveRole} "${quickLbl}"` : '';
+                      if (sample && !seenOffAbove.has(sample)) {
+                        seenOffAbove.add(sample);
+                        offscreenAboveSamples.push(sample);
+                      }
+                    }
+                    if (!isContentEditable && isNativeControl && !el.querySelector(INTERACTIVE_DESC_SEL)) {
+                      skipDescendants = true;
                     }
                   }
-                  if (LEAF_INTERACTIVE_ROLES[effectiveRole] || isNativeControl) skipDescendants = true;
                 } else if (clippedBelow) {
-                  offscreenBelowCount++;
-                  if (offscreenBelowSamples.length < 6) {
-                    const quickLbl = fn.sanitize(
-                      el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('value') || el.textContent || '',
-                      36
-                    );
-                    const sample = quickLbl ? `${effectiveRole} "${quickLbl}"` : '';
-                    if (sample && !seenOffBelow.has(sample)) {
-                      seenOffBelow.add(sample);
-                      offscreenBelowSamples.push(sample);
+                  if (!isHoverRevealEl) {
+                    offscreenBelowCount++;
+                    if (offscreenBelowSamples.length < 6) {
+                      const quickLbl = fn.sanitize(
+                        el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('value') || el.textContent || '',
+                        36
+                      );
+                      const sample = quickLbl ? `${effectiveRole} "${quickLbl}"` : '';
+                      if (sample && !seenOffBelow.has(sample)) {
+                        seenOffBelow.add(sample);
+                        offscreenBelowSamples.push(sample);
+                      }
+                    }
+                    if (!isContentEditable && isNativeControl && !el.querySelector(INTERACTIVE_DESC_SEL)) {
+                      skipDescendants = true;
                     }
                   }
-                  if (LEAF_INTERACTIVE_ROLES[effectiveRole] || isNativeControl) skipDescendants = true;
                 } else if (
                   !clippedSide &&
+                  (!isHoverRevealEl || hoverRevealEmitted < MAX_HOVER_REVEAL) &&
                   emittedInteractive < MAX_VIEWPORT_ELS &&
                   entries.length < MAX_FRAME_ENTRIES &&
                   (emittedInteractive < GENERAL_VIEWPORT_CAP ||
@@ -3792,9 +4777,61 @@ class ChromiumManager {
                     effectiveRole === 'searchbox' ||
                     effectiveRole === 'combobox')
                 ) {
-                  const occ = fn.isElementUnoccluded(hitTargetEl, r, nT, nB, nL, nR);
+                  const occ = fn.isElementUnoccluded(hitTargetEl, r, useClipT, useClipB, useClipL, useClipR, isHoverRevealEl);
                   if (occ.ok) {
-                    const safeName = fn.getAccessibleName(el, effectiveRole, isSubmitBtn);
+                    let safeName = fn.getAccessibleName(el, effectiveRole, isSubmitBtn);
+                    const rawAriaLbl = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+                    const initialNameLow = safeName.toLowerCase();
+                    const hasNestedPropVal = tableCols.length > 0 && rawAriaLbl !== 'property value' && Boolean(el.querySelector?.('[aria-label="property value"]'));
+                    let suppressEmptyPropNoise = false;
+                    if (
+                      rawAriaLbl === 'property value' ||
+                      initialNameLow === 'property value' ||
+                      hasNestedPropVal ||
+                      rawAriaLbl === 'checkbox' ||
+                      initialNameLow === 'checkbox' ||
+                      isGridCellControl
+                    ) {
+                      let matchedLabel = '';
+                      if (tableCols.length > 0) {
+                        for (let ci = 0; ci < tableCols.length; ci++) {
+                          const col = tableCols[ci];
+                          if ((!col.tableRoot || col.tableRoot.contains(el)) && r.top >= col.bottom - 8 && occ.cx >= col.left - 8 && occ.cx <= col.right + 8) {
+                            matchedLabel = col.label;
+                            break;
+                          }
+                        }
+                      }
+                      if (!matchedLabel && (rawAriaLbl === 'property value' || initialNameLow === 'property value')) {
+                        // Notion Page Properties key-value row fallback: label sits immediately to the left sibling
+                        let probeNode: HTMLElement | null = el;
+                        for (let up = 0; up < 3 && probeNode && probeNode !== body; up++) {
+                          const prevSib = probeNode.previousElementSibling as HTMLElement | null;
+                          if (prevSib) {
+                            const pr = prevSib.getBoundingClientRect();
+                            if (pr.width >= 16 && pr.right <= r.left + 8 && Math.abs(pr.top - r.top) <= 14) {
+                              const plbl = fn.sanitize(prevSib.textContent || '', 36);
+                              if (plbl && !/^(?:property\s+value|empty)$/i.test(plbl)) {
+                                matchedLabel = plbl;
+                                break;
+                              }
+                            }
+                          }
+                          probeNode = probeNode.parentElement;
+                        }
+                      }
+                      if (matchedLabel) {
+                        if (!safeName || initialNameLow === 'property value' || initialNameLow === 'checkbox') {
+                          safeName = `${matchedLabel} (empty)`;
+                        } else if (!initialNameLow.startsWith(matchedLabel.toLowerCase())) {
+                          safeName = fn.sanitize(`${matchedLabel}: ${safeName}`, 100);
+                        }
+                      } else if (initialNameLow === 'property value') {
+                        // Unheaded empty property cell is pure noise — suppress generic "property value"
+                        safeName = '';
+                        suppressEmptyPropNoise = true;
+                      }
+                    }
                     let safeValue = '';
                     if (tag === 'INPUT' && !isSubmitBtn && inputType !== 'checkbox' && inputType !== 'radio') {
                       const rawV = (el as HTMLInputElement).value || '';
@@ -3807,6 +4844,18 @@ class ChromiumManager {
                       safeValue = fn.sanitize(selOpt ? selOpt.textContent || selEl.value : selEl.value || '', 90);
                     } else if (isContentEditable) {
                       safeValue = fn.sanitize(el.textContent || '', 90);
+                    }
+
+                    const isExplicitIconControl =
+                      tag === 'BUTTON' ||
+                      tag === 'SUMMARY' ||
+                      isSubmitBtn ||
+                      isNativeLink ||
+                      hasAriaTrigger ||
+                      isCustomBtnTag ||
+                      isHoverRevealEl;
+                    if (!suppressEmptyPropNoise && !safeName && !safeValue && isExplicitIconControl) {
+                      safeName = effectiveRole === 'link' ? 'link' : 'icon button';
                     }
 
                     const isAlwaysInput =
@@ -3822,14 +4871,19 @@ class ChromiumManager {
 
                     const nameLow = safeName.toLowerCase();
                     if (
-                      (safeName.length > 0 || safeValue.length > 0 || isAlwaysInput) &&
-                      !(priority <= 1 && (safeName.length > 80 || nameLow === 'div' || nameLow === 'span' || nameLow === 'section'))
+                      (isHoverRevealEl
+                        ? safeName.length > 0 && safeName.length <= 80
+                        : safeName.length > 0 || safeValue.length > 0 || isAlwaysInput) &&
+                      !(priority <= 1 && (safeName.length > 120 || nameLow === 'div' || nameLow === 'span' || nameLow === 'section'))
                     ) {
-                      // Dedup near-identical center controls (e.g. overlapping span/div inside button)
+                      // Only dedup overlapping ancestor/descendant controls or exact-center duplicates — never collapse adjacent sibling icon buttons
                       let dupIdx = -1;
                       if (!isCanvas) {
                         for (let s = 0; s < seenCenters.length; s++) {
-                          if (Math.abs(seenCenters[s].x - occ.cx) <= 10 && Math.abs(seenCenters[s].y - occ.cy) <= 10) {
+                          const sc = seenCenters[s];
+                          const dx = Math.abs(sc.x - occ.cx);
+                          const dy = Math.abs(sc.y - occ.cy);
+                          if ((dx <= 4 && dy <= 4) || (dx <= 12 && dy <= 12 && (sc.el.contains(el) || el.contains(sc.el) || (nameLow.length > 0 && sc.nameLower === nameLow)))) {
                             dupIdx = s;
                             break;
                           }
@@ -3853,7 +4907,7 @@ class ChromiumManager {
 
                         const extras: string[] = [];
                         const expAttr = el.getAttribute('aria-expanded');
-                        if (expAttr === 'true' || expAttr === 'false') extras.push(`expanded: ${expAttr}`);
+                        if (effectiveRole === 'combobox' && expAttr === 'true') extras.push('expanded: true');
                         if (el.getAttribute('aria-selected') === 'true') extras.push('selected: true');
                         const chkAttr = el.getAttribute('aria-checked');
                         if (inputType === 'checkbox' || inputType === 'radio') {
@@ -3865,7 +4919,12 @@ class ChromiumManager {
                           extras.push('disabled: true');
                         }
                         if (el === deepActiveEl) extras.push('focused: true');
-                        if (nInModal) extras.push('in_modal: true');
+                        const isSidebarEl =
+                          !nInModal &&
+                          nextInChrome &&
+                          occ.cx <= 340 &&
+                          (roleAttr === 'treeitem' ||
+                            Boolean(el.closest && el.closest('aside, [role="tree"], [class*="sidebar" i], [id*="sidebar" i], .notion-sidebar')));
                         const activeDescId = el.getAttribute('aria-activedescendant');
                         if (activeDescId) {
                           const activeDescNode = document.getElementById(activeDescId);
@@ -3883,7 +4942,78 @@ class ChromiumManager {
 
                         if (isCanvas) {
                           hasCanvas = true;
-                          if (r.width * r.height >= 90000) hasWorkspaceCanvas = true;
+                          const area = Math.round(r.width * r.height);
+                          canvasCount++;
+                          if (area >= 90000) hasWorkspaceCanvas = true;
+                          if (area > maxCanvasArea) {
+                            maxCanvasArea = area;
+                            maxCanvasRect = {
+                              x: Math.round(r.left + fOffX),
+                              y: Math.round(r.top + fOffY),
+                              width: Math.round(r.width),
+                              height: Math.round(r.height),
+                            };
+                            canvasCursor = cs.cursor || '';
+                          }
+                        } else {
+                          if (effectiveRole === 'gridcell' || effectiveRole === 'columnheader' || effectiveRole === 'rowheader') {
+                            gridRoleCount++;
+                          }
+                          if (isContentEditable) {
+                            contentEditableCount++;
+                            const ceArea = Math.round(r.width * r.height);
+                            if (ceArea > largestContentEditableArea) largestContentEditableArea = ceArea;
+                            if (el.hasAttribute('data-block-id') || (el.parentElement && el.parentElement.hasAttribute('data-block-id'))) {
+                              blockEditorHints++;
+                            }
+                          }
+                          if (
+                            (effectiveRole === 'textbox' ||
+                              effectiveRole === 'combobox' ||
+                              effectiveRole === 'spinbutton') &&
+                            tag !== 'select'
+                          ) {
+                            const fieldMeta = `${safeName} ${el.getAttribute('placeholder') || ''} ${el.getAttribute('id') || ''}`.toLowerCase();
+                            const explicitCellField = /\b(?:name\s*box|formula\s*bar|formula\s*input|cell\s*ref|cell\s*name|go\s*to\s*cell|\bfx\b)\b/i.test(fieldMeta);
+                            const isNonQuarterA1 =
+                              /^[A-Z]{1,3}[1-9][0-9]{0,4}(?::[A-Z]{1,3}[1-9][0-9]{0,4})?$/.test(safeValue) &&
+                              !/^(?:Q[1-4]|H[12]|S[1-4]|V[1-9]|M[1-9]|FY\d+)$/i.test(safeValue) &&
+                              !/\b(?:filter|quarter|period|version|search|year|date)\b/i.test(fieldMeta) &&
+                              r.width <= 180;
+                            if (explicitCellField || isNonQuarterA1) {
+                              formulaNameHints++;
+                            }
+                            if (el.getAttribute('aria-multiline') === 'true') {
+                              const mlArea = Math.round(r.width * r.height);
+                              if (mlArea > largestContentEditableArea) largestContentEditableArea = mlArea;
+                            }
+                          }
+                          if (effectiveRole === 'button' || effectiveRole === 'menuitem' || effectiveRole === 'tab' || effectiveRole === 'combobox' || effectiveRole === 'treeitem') {
+                            const btnLow = safeName.toLowerCase();
+                            if (
+                              /^(?:bold|italic|underline|strikethrough|font\s*size|font\s*family|heading|styles|align|bulleted\s*list|numbered\s*list|line\s*spacing|text\s*color|highlight\s*color)\b/i.test(btnLow) ||
+                              /\b(?:bold|italic|underline|bulleted\s*list|numbered\s*list|insert\s*link|text\s*color|normal\s*text)\b/i.test(btnLow)
+                            ) {
+                              richToolbarHints++;
+                            }
+                            if (
+                              /\b(?:rectangle|ellipse|circle|diamond|arrow|pencil|pen\s*tool|brush|eraser|sticky\s*note|connector|frame\s*tool|hand\s*tool|select\s*tool|freehand|draw|lasso|shape)\b/i.test(btnLow)
+                            ) {
+                              drawingToolHints++;
+                            }
+                            if (/^\d{2,3}%$/.test(safeValue || safeName) || /\b(?:zoom\s*in|zoom\s*out|zoom\s*level)\b/i.test(btnLow)) {
+                              zoomPercentHints++;
+                            }
+                            if (/\b(?:filter|slicer|date\s*range|granularity|segment|metric|dimension)\b/i.test(btnLow)) {
+                              filterControlHints++;
+                            }
+                            if (
+                              effectiveRole === 'treeitem' ||
+                              /\b(?:board|kanban|timeline|gallery|backlog|roadmap|sprint|properties|add\s*a?\s*property|new\s*page|add\s*page|create\s*issue|new\s*issue|quick\s*find|search\s*or\s*jump|assignee|priority|due\s*date|database)\b/i.test(btnLow)
+                            ) {
+                              saasViewHints++;
+                            }
+                          }
                         }
 
                         const elEntry = {
@@ -3899,37 +5029,45 @@ class ChromiumManager {
                           priority,
                           isCanvas,
                           area: Math.round(r.width * r.height),
+                          inModal: nInModal,
+                          inSidebar: isSidebarEl,
                           extras,
                         };
 
                         if (dupIdx !== -1) {
                           const replacePos = seenCenters[dupIdx].entryIdx;
                           entries[replacePos] = elEntry;
-                          seenCenters[dupIdx] = { x: occ.cx, y: occ.cy, nameLower: nameLow, priority, entryIdx: replacePos };
+                          seenCenters[dupIdx] = { x: occ.cx, y: occ.cy, el, nameLower: nameLow, priority, entryIdx: replacePos };
+                          if (isHoverRevealEl) hoverRevealEmitted++;
                         } else if (deferChromeEntry) {
-                          if (overflowChromeEntries.length < 60) {
+                          if (overflowChromeEntries.length < 80) {
                             overflowChromeEntries.push(elEntry);
                           }
                         } else {
-                          seenCenters.push({ x: occ.cx, y: occ.cy, nameLower: nameLow, priority, entryIdx: entries.length });
+                          seenCenters.push({ x: occ.cx, y: occ.cy, el, nameLower: nameLow, priority, entryIdx: entries.length });
                           entries.push(elEntry);
                           emittedInteractive++;
+                          if (isHoverRevealEl) hoverRevealEmitted++;
                           if (nextInChrome) chromeInteractive++;
                         }
 
+                        if (!isContentEditable) nextHasInteractiveAncestor = true;
                         if (safeName) nextSuppressed = nameLow;
                         if (roleAttr === 'combobox' || roleAttr === 'listbox' || roleAttr === 'menu' || nInModal) {
                           nextDepth = Math.min(4, cur.depth + 1);
                         }
                       }
-                      if (LEAF_INTERACTIVE_ROLES[effectiveRole] || isNativeControl) {
+                      if (
+                        !isContentEditable &&
+                        (isInputTag || tag === 'TEXTAREA' || tag === 'SELECT' || isCanvas || (LEAF_INTERACTIVE_ROLES[effectiveRole] && !el.querySelector(INTERACTIVE_DESC_SEL)))
+                      ) {
                         skipDescendants = true;
                       }
                     }
                   }
                 }
               }
-              } else if (!selfVisHidden) {
+              } else if (!selfVisHidden && !isHoverHiddenNode) {
                 // Check Modal/Landmark containers or Headings or short Text blocks
                 const isHeading = /^H[1-6]$/.test(tag) || roleAttr === 'heading';
                 const isListboxContainer = roleAttr === 'listbox' && el.childElementCount > 0;
@@ -3957,7 +5095,12 @@ class ChromiumManager {
                     });
                     nextDepth = Math.min(4, cur.depth + 1);
                   }
-                } else if (isModalContainer && el !== activeModalEl) {
+                } else if (
+                  isModalContainer &&
+                  el !== activeModalEl &&
+                  cs.pointerEvents !== 'none' &&
+                  (el.childElementCount > 0 || (el.textContent || '').trim().length > 0)
+                ) {
                   const mr = rectCache || (rectCache = el.getBoundingClientRect());
                   if (mr.bottom > nT + 2 && mr.top < nB - 2 && entries.length < MAX_FRAME_ENTRIES) {
                     const mName = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 80);
@@ -3998,8 +5141,8 @@ class ChromiumManager {
                   }
                 } else if (
                   !nextInChrome &&
-                  textLineCount < 65 &&
-                  entries.length < MAX_FRAME_ENTRIES &&
+                  textLineCount < 20 &&
+                  entries.length < MAX_FRAME_ENTRIES - 60 &&
                   el.childElementCount === 0 &&
                   !isSvgRoot
                 ) {
@@ -4024,7 +5167,15 @@ class ChromiumManager {
               }
             }
 
-            if (isSvgRoot) continue;
+            if (isSvgRoot) {
+              if (!selfVisHidden && !isHoverHiddenNode && !cur.skipUi && el.childElementCount >= 5) {
+                const sr = rectCache || (rectCache = el.getBoundingClientRect());
+                if (sr.width >= 180 && sr.height >= 120 && sr.bottom > nT + 4 && sr.top < nB - 4) {
+                  largeSvgChartCount++;
+                }
+              }
+              continue;
+            }
             const nextSkipUi = cur.skipUi || skipDescendants;
             if (nextSkipUi && (!wantText || !nextInTextRoot || remainingBelowChars >= 4000 || (isNativeControl && tag !== 'A'))) {
               continue;
@@ -4041,11 +5192,17 @@ class ChromiumManager {
                   cB: nB,
                   cL: nL,
                   cR: nR,
+                  pT: npT,
+                  pB: npB,
+                  pL: npL,
+                  pR: npR,
                   inModal: nInModal,
                   suppressed: nextSuppressed,
                   inTextRoot: nextInTextRoot,
                   skipUi: nextSkipUi,
                   inChrome: nextInChrome,
+                  inHoverReveal: nextInHoverReveal,
+                  hasInteractiveAncestor: nextHasInteractiveAncestor,
                 });
               }
             }
@@ -4058,11 +5215,17 @@ class ChromiumManager {
                 cB: nB,
                 cL: nL,
                 cR: nR,
+                pT: npT,
+                pB: npB,
+                pL: npL,
+                pR: npR,
                 inModal: nInModal,
                 suppressed: nextSuppressed,
                 inTextRoot: nextInTextRoot,
                 skipUi: nextSkipUi,
                 inChrome: nextInChrome,
+                inHoverReveal: nextInHoverReveal,
+                hasInteractiveAncestor: nextHasInteractiveAncestor,
               });
             }
           }
@@ -4182,7 +5345,7 @@ class ChromiumManager {
             const fIsInput =
               fTag === 'input' ||
               fTag === 'textarea' ||
-              deepActiveEl.getAttribute('contenteditable') === 'true' ||
+              (deepActiveEl as HTMLElement).isContentEditable ||
               fRole === 'textbox' ||
               fRole === 'searchbox' ||
               fRole === 'combobox';
@@ -4211,6 +5374,44 @@ class ChromiumManager {
             sigElCount > 20 &&
             !isBlockingModal;
 
+          const gridContainerCount = document.querySelectorAll('[role="grid"], [role="treegrid"]').length;
+          gridRoleCount += gridContainerCount * 2;
+
+          // Order same-row horizontal sibling controls strictly left-to-right (fixes Notion flexbox/cell DOM inversion)
+          let iSort = 0;
+          while (iSort < entries.length) {
+            const first = entries[iSort];
+            if (first.kind !== 'el' || first.area > 40000) {
+              iSort++;
+              continue;
+            }
+            let jSort = iSort + 1;
+            let minY = first.y;
+            let maxY = first.y;
+            while (jSort < entries.length) {
+              const cand = entries[jSort];
+              if (
+                cand.kind !== 'el' ||
+                cand.area > 40000 ||
+                cand.depth !== first.depth ||
+                Boolean(cand.inModal) !== Boolean(first.inModal) ||
+                Math.max(maxY, cand.y) - Math.min(minY, cand.y) > 10
+              ) {
+                break;
+              }
+              if (cand.y < minY) minY = cand.y;
+              if (cand.y > maxY) maxY = cand.y;
+              jSort++;
+            }
+            if (jSort - iSort > 1) {
+              const rowSlice = entries.slice(iSort, jSort).sort((a, b) => (a.kind === 'el' && b.kind === 'el' ? a.x - b.x : 0));
+              for (let k = 0; k < rowSlice.length; k++) {
+                entries[iSort + k] = rowSlice[k];
+              }
+            }
+            iSort = jSort;
+          }
+
           return {
             title: fn.sanitize(document.title || '', 70),
             entries,
@@ -4221,6 +5422,25 @@ class ChromiumManager {
             offscreenBelowSamples,
             hasCanvas,
             hasWorkspaceCanvas,
+            uiSignals: {
+              canvasCount,
+              maxCanvasArea,
+              maxCanvasRect,
+              canvasCursor,
+              largeSvgChartCount,
+              gridRoleCount,
+              formulaNameHints,
+              largestContentEditableArea,
+              contentEditableCount,
+              blockEditorHints,
+              saasViewHints,
+              portalOverlayHints,
+              sidebarSplitDetected,
+              richToolbarHints,
+              drawingToolHints,
+              zoomPercentHints,
+              filterControlHints,
+            },
             collectedHrefs,
             visibleIframeCount,
             focusedElement,
@@ -4256,6 +5476,13 @@ class ChromiumManager {
         offscreenElements: { aboveCount: 0, belowCount: 0, aboveSamples: [], belowSamples: [] },
         hasCanvas: false,
         hasWorkspaceCanvas: false,
+        uiProfile: {
+          mode: 'STANDARD_DOM',
+          confidence: 'medium',
+          signals: [],
+          capabilities: ['DOM_AXT'],
+          anchors: {},
+        },
         focusedElement: null,
         quickDomSig: '',
         pageScrollYVal: 0,
@@ -4270,15 +5497,17 @@ class ChromiumManager {
     const lines: string[] = [];
     let totalChars = 0;
     let interactiveCounter = 0;
-    const MAX_INTERACTIVE = 240;
-    const MAX_LINES = 360;
-    const MAX_CHARS = 21000;
+    const MAX_INTERACTIVE = 320;
+    const MAX_LINES = 450;
+    const MAX_CHARS = 28000;
     let hasCanvas = Boolean(mainRes.hasCanvas);
     let hasWorkspaceCanvas = Boolean(mainRes.hasWorkspaceCanvas);
     let offscreenAboveCount = Number(mainRes.offscreenAboveCount || 0);
     let offscreenBelowCount = Number(mainRes.offscreenBelowCount || 0);
     const offscreenAboveSamples: string[] = Array.isArray(mainRes.offscreenAboveSamples) ? [...mainRes.offscreenAboveSamples] : [];
     const offscreenBelowSamples: string[] = Array.isArray(mainRes.offscreenBelowSamples) ? [...mainRes.offscreenBelowSamples] : [];
+    let firstModalElId: string | undefined;
+    let firstSidebarElId: string | undefined;
 
     const appendFrameEntries = (frame: any, offX: number, offY: number, entries: any[], baseIndent = 0) => {
       for (const item of entries) {
@@ -4292,6 +5521,8 @@ class ChromiumManager {
         }
         if (interactiveCounter >= MAX_INTERACTIVE) continue;
         const id = `el-${++interactiveCounter}`;
+        if (!firstModalElId && item.inModal) firstModalElId = id;
+        if (!firstSidebarElId && item.inSidebar) firstSidebarElId = id;
         this.axTargetMap.set(id, {
           frame,
           refKey: item.refKey,
@@ -4494,6 +5725,180 @@ class ChromiumManager {
     const suspectedClosedShadow =
       Boolean(mainRes.suspectedClosedShadow) && interactiveCounter === 0 && pageText.length < 40;
 
+    // Aggregate UI rendering signals across main frame and visible child frames (100% DOM/layout driven)
+    const sig = { ...(mainRes.uiSignals || {}) } as any;
+    let bestCanvasRect: { x: number; y: number; width: number; height: number } | undefined = sig.maxCanvasRect || undefined;
+    let bestCanvasArea = Number(sig.maxCanvasArea || 0);
+    let bestCanvasCursor = String(sig.canvasCursor || '');
+    let totalCanvasCount = Number(sig.canvasCount || 0);
+    let totalLargeSvgCharts = Number(sig.largeSvgChartCount || 0);
+    let totalGridRoles = Number(sig.gridRoleCount || 0);
+    let totalFormulaHints = Number(sig.formulaNameHints || 0);
+    let maxContentEditableArea = Number(sig.largestContentEditableArea || 0);
+    let totalEditableCount = Number(sig.contentEditableCount || 0);
+    let totalBlockEditorHints = Number(sig.blockEditorHints || 0);
+    let totalSaasViewHints = Number(sig.saasViewHints || 0);
+    let totalPortalOverlays = Number(sig.portalOverlayHints || 0);
+    const sidebarSplitDetected = Boolean(sig.sidebarSplitDetected);
+    let totalRichToolbar = Number(sig.richToolbarHints || 0);
+    let totalDrawingTools = Number(sig.drawingToolHints || 0);
+    let totalZoomHints = Number(sig.zoomPercentHints || 0);
+    let totalFilterHints = Number(sig.filterControlHints || 0);
+
+    // Also include any child frame signals if present
+    // (childResults scope finished above; compute anchors from resolved axTargetMap)
+    const anchors: UiProfile['anchors'] = {};
+    if (bestCanvasRect) anchors.mainCanvasRect = bestCanvasRect;
+    let largestCanvasEntryArea = 0;
+    for (const [elId, entry] of this.axTargetMap.entries()) {
+      if (entry.role === 'canvas') {
+        if (!anchors.mainCanvasEl || bestCanvasArea >= largestCanvasEntryArea) {
+          anchors.mainCanvasEl = elId;
+          largestCanvasEntryArea = bestCanvasArea;
+        }
+        continue;
+      }
+      const nLow = `${entry.name || ''} ${entry.value || ''}`.toLowerCase();
+      const nameLowOnly = (entry.name || '').toLowerCase();
+      const valTrimmed = (entry.value || '').trim();
+      if (
+        !anchors.nameBoxEl &&
+        (entry.role === 'textbox' || entry.role === 'combobox') &&
+        !/\b(?:filter|quarter|period|search|date|year)\b/i.test(nameLowOnly) &&
+        (/\b(?:name\s*box|cell\s*ref|go\s*to\s*cell)\b/i.test(nameLowOnly) ||
+          (/^[A-Z]{1,3}[1-9][0-9]{0,4}(?::[A-Z]{1,3}[1-9][0-9]{0,4})?$/.test(valTrimmed) &&
+            !/^(?:Q[1-4]|H[12]|S[1-4]|V[1-9]|M[1-9]|FY\d+)$/i.test(valTrimmed) &&
+            (entry.fallbackPoint?.y || 999) < 260 &&
+            (totalGridRoles >= 1 || totalFormulaHints >= 1)))
+      ) {
+        anchors.nameBoxEl = elId;
+      } else if (
+        !anchors.formulaBarEl &&
+        (entry.role === 'textbox' || entry.role === 'combobox') &&
+        /\b(?:formula\s*bar|formula\s*input|\bfx\b)\b/i.test(nLow)
+      ) {
+        anchors.formulaBarEl = elId;
+      } else if (
+        !anchors.editorEl &&
+        entry.role === 'textbox' &&
+        (maxContentEditableArea >= 20000 || totalBlockEditorHints >= 1) &&
+        (entry.fallbackPoint?.y || 0) > 70
+      ) {
+        anchors.editorEl = elId;
+      }
+    }
+
+    // Track first sidebar & floating overlay anchor internally from resolved entries
+    if (firstModalElId) anchors.activeOverlayEl = firstModalElId;
+    if (firstSidebarElId) anchors.sidebarEl = firstSidebarElId;
+
+    const vpArea = Math.max(1, vp.width * vp.height);
+    const detectedSignals: string[] = [];
+    if (totalGridRoles > 0) detectedSignals.push(`grid_roles=${totalGridRoles}`);
+    if (totalFormulaHints > 0) detectedSignals.push(`formula_hints=${totalFormulaHints}`);
+    if (totalBlockEditorHints > 0) detectedSignals.push(`block_editor=${totalBlockEditorHints}`);
+    if (totalSaasViewHints > 0) detectedSignals.push(`saas_views=${totalSaasViewHints}`);
+    if (sidebarSplitDetected) detectedSignals.push('sidebar_split=1');
+    if (totalPortalOverlays > 0) detectedSignals.push(`portal_overlays=${totalPortalOverlays}`);
+    if (maxContentEditableArea >= 12000) detectedSignals.push(`rich_editor_area=${maxContentEditableArea}`);
+    if (totalRichToolbar > 0) detectedSignals.push(`rich_toolbar=${totalRichToolbar}`);
+    if (bestCanvasArea > 0) detectedSignals.push(`canvas=${totalCanvasCount}(max=${bestCanvasArea}px2)`);
+    if (totalDrawingTools > 0) detectedSignals.push(`draw_tools=${totalDrawingTools}`);
+    if (totalZoomHints > 0) detectedSignals.push(`zoom_ctrl=${totalZoomHints}`);
+    if (totalLargeSvgCharts > 0) detectedSignals.push(`svg_charts=${totalLargeSvgCharts}`);
+    if (totalFilterHints > 0) detectedSignals.push(`filters=${totalFilterHints}`);
+
+    let mode: UiRenderingMode = 'STANDARD_DOM';
+    let confidence: 'high' | 'medium' = 'high';
+    const capabilities: UiCapability[] = ['DOM_AXT'];
+
+    const looksLikeTrueSpreadsheet =
+      totalFormulaHints >= 1 ||
+      Boolean(anchors.nameBoxEl) ||
+      Boolean(anchors.formulaBarEl) ||
+      (hasWorkspaceCanvas && (totalCanvasCount === 1 || totalGridRoles >= 1)) ||
+      (totalGridRoles >= 6 && totalBlockEditorHints === 0 && totalSaasViewHints < 3);
+
+    const isSpreadsheetSignal =
+      looksLikeTrueSpreadsheet &&
+      (totalGridRoles >= 3 ||
+        (totalFormulaHints >= 1 && (totalGridRoles >= 1 || (hasWorkspaceCanvas && (totalCanvasCount === 1 || Boolean(anchors.formulaBarEl))))) ||
+        Boolean(anchors.nameBoxEl && (hasWorkspaceCanvas || totalGridRoles >= 1)) ||
+        Boolean(anchors.formulaBarEl && (hasWorkspaceCanvas || totalGridRoles >= 1)));
+
+    const isClassicToolbarDoc = totalRichToolbar >= 4 && totalSaasViewHints < 2 && !sidebarSplitDetected;
+
+    const isSaasWorkspaceSignal =
+      !isSpreadsheetSignal &&
+      !isClassicToolbarDoc &&
+      (totalBlockEditorHints >= 2 ||
+        (totalBlockEditorHints >= 1 && (totalSaasViewHints >= 1 || sidebarSplitDetected || totalPortalOverlays > 0)) ||
+        (totalSaasViewHints >= 3 && (sidebarSplitDetected || totalEditableCount >= 1 || totalGridRoles >= 1 || totalPortalOverlays > 0)) ||
+        (sidebarSplitDetected && totalEditableCount >= 2 && totalRichToolbar < 3));
+
+    const isRichDocSignal =
+      !isSpreadsheetSignal &&
+      !isSaasWorkspaceSignal &&
+      (maxContentEditableArea >= 38000 ||
+        (totalRichToolbar >= 3 && (maxContentEditableArea >= 8000 || hasWorkspaceCanvas)));
+
+    const isSpatialCanvasSignal =
+      !isSpreadsheetSignal &&
+      !isSaasWorkspaceSignal &&
+      !isRichDocSignal &&
+      hasWorkspaceCanvas &&
+      (totalDrawingTools >= 2 ||
+        bestCanvasCursor === 'crosshair' ||
+        bestCanvasCursor === 'grab' ||
+        (bestCanvasArea >= vpArea * 0.35 && totalZoomHints >= 1 && totalLargeSvgCharts === 0) ||
+        bestCanvasArea >= vpArea * 0.55);
+
+    const isDataVizSignal =
+      !isSpreadsheetSignal &&
+      !isSaasWorkspaceSignal &&
+      !isRichDocSignal &&
+      !isSpatialCanvasSignal &&
+      (totalLargeSvgCharts >= 1 ||
+        bestCanvasArea >= 35000 ||
+        (totalCanvasCount >= 2 && bestCanvasArea >= 15000));
+
+    if (isSpreadsheetSignal) {
+      mode = 'GRID_SPREADSHEET';
+      capabilities.push('GRID_CLIPBOARD', 'MACRO');
+      if (hasCanvas) capabilities.push('CANVAS_VISUAL');
+    } else if (isSaasWorkspaceSignal) {
+      mode = 'SAAS_WORKSPACE';
+      capabilities.push('BLOCK_EDITOR', 'DOC_CLIPBOARD', 'MACRO');
+      if (totalPortalOverlays > 0) capabilities.push('PORTAL_OVERLAY');
+      if (hasCanvas) capabilities.push('CANVAS_VISUAL');
+    } else if (isRichDocSignal) {
+      mode = 'RICH_TEXT_EDITOR';
+      capabilities.push('DOC_CLIPBOARD', 'MACRO');
+      if (hasCanvas) capabilities.push('CANVAS_VISUAL');
+    } else if (isSpatialCanvasSignal) {
+      mode = 'SPATIAL_CANVAS_WORKSPACE';
+      capabilities.push('CANVAS_VISUAL', 'SVG_CLIPBOARD', 'MACRO');
+    } else if (isDataVizSignal) {
+      mode = 'DATA_VIZ_CANVAS';
+      capabilities.push('CANVAS_VISUAL');
+      if (totalFilterHints === 0 && totalLargeSvgCharts === 0 && bestCanvasArea < 120000) {
+        confidence = 'medium';
+      }
+    }
+
+    if (totalPortalOverlays > 0 && !capabilities.includes('PORTAL_OVERLAY')) {
+      capabilities.push('PORTAL_OVERLAY');
+    }
+
+    const uiProfile: UiProfile = {
+      mode,
+      confidence,
+      signals: detectedSignals,
+      capabilities,
+      ...(totalPortalOverlays > 0 ? { activeOverlayCount: totalPortalOverlays } : {}),
+      anchors,
+    };
+
     return {
       title: String(mainRes.title || ''),
       accessibilityTree: lines.join('\n'),
@@ -4506,6 +5911,7 @@ class ChromiumManager {
       },
       hasCanvas,
       hasWorkspaceCanvas,
+      uiProfile,
       focusedElement: mainRes.focusedElement || null,
       quickDomSig: mainRes.quickDomSig || '',
       pageScrollYVal: Number(mainRes.pageScrollY || 0),
@@ -4577,6 +5983,7 @@ class ChromiumManager {
       offscreenElements,
       hasCanvas,
       hasWorkspaceCanvas,
+      uiProfile,
       focusedElement,
       quickDomSig,
       pageScrollYVal,
@@ -4680,6 +6087,7 @@ class ChromiumManager {
       offscreenElements,
       hasCanvas,
       hasWorkspaceCanvas,
+      uiProfile,
       elementLinks,
       elementCount,
       focusedElement,
@@ -4956,14 +6364,19 @@ class ChromiumManager {
             value = String((ae as HTMLElement).textContent || '');
           }
         }
-        const optEls = document.querySelectorAll('[role="option"], [role="listbox"] li, [role="listbox"] button');
+        const optEls = document.querySelectorAll(
+          '[role="option"], [role="menuitem"], [role="listbox"] li, [role="listbox"] button, ' +
+          '.notion-overlay-container [role="button"], [data-radix-popper-content-wrapper] button, ' +
+          '[data-floating-ui-portal] button, .MuiPopover-root button, .ant-popover button'
+        );
         let visibleOpts = 0;
         for (let i = 0; i < optEls.length && i < 60; i++) {
           const o = optEls[i] as HTMLElement;
+          if (o.closest && o.closest('[aria-hidden="true"], [inert]')) continue;
           const r = o.getBoundingClientRect();
           if (r.width >= 6 && r.height >= 6) {
             const cs = window.getComputedStyle(o);
-            if (cs.display !== 'none' && cs.visibility !== 'hidden') {
+            if (cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0) {
               visibleOpts++;
               if (o.getAttribute('aria-selected') === 'true') hasActiveOption = true;
             }
@@ -5008,6 +6421,24 @@ class ChromiumManager {
       } catch (err: any) {
         console.warn('GoBack notice:', err?.message || err);
       }
+      void this.emitScreencastSnapshot(page);
+      void this.broadcastMetaNow();
+      return this._getStateUnsafe({ skipScreenshot: options?.skipScreenshot });
+    });
+  }
+
+  public goForward(options?: { skipScreenshot?: boolean }): Promise<RealBrowserState> {
+    return this.enqueueBrowserOp(async () => {
+      await this.init();
+      const page = await this.getActivePage();
+      try {
+        await page.goForward({ waitUntil: 'commit', timeout: 12000 });
+        await this.waitForDomReady(page, 600);
+      } catch (err: any) {
+        console.warn('GoForward notice:', err?.message || err);
+      }
+      void this.emitScreencastSnapshot(page);
+      void this.broadcastMetaNow();
       return this._getStateUnsafe({ skipScreenshot: options?.skipScreenshot });
     });
   }
@@ -5037,6 +6468,8 @@ class ChromiumManager {
         console.warn('Navigation notice:', err.message);
       }
 
+      void this.emitScreencastSnapshot(page);
+      void this.broadcastMetaNow();
       return this._getStateUnsafe({ skipScreenshot: options?.skipScreenshot });
     });
   }
@@ -5049,8 +6482,11 @@ class ChromiumManager {
       const newPage = await this.context.newPage();
       const assignedId = this.registerPage(newPage);
       this.activePageId = assignedId;
+      this.lastScreencastBuffer = null;
+      void this.broadcastMetaNow();
       await this.ensurePageStealth(newPage);
       await newPage.bringToFront().catch(() => {});
+      await this.syncScreencastTarget();
 
       let formatted = (url || 'https://www.google.com').trim();
       const resolvedFromMap = this.resolveUrlFromRef(formatted);
@@ -5067,6 +6503,8 @@ class ChromiumManager {
       }
 
       await this.fastGotoAndReady(newPage, formatted, 15000, 650).catch(() => {});
+      void this.emitScreencastSnapshot(newPage);
+      void this.broadcastMetaNow();
       return this._getStateUnsafe({ skipScreenshot: options?.skipScreenshot });
     });
   }
@@ -5138,9 +6576,13 @@ class ChromiumManager {
         throw new Error(`Tab "${tabId}" not found. Open tabs: ${openSummary}`);
       }
       this.activePageId = resolvedId;
+      this.lastScreencastBuffer = null;
       const page = this.pages.get(resolvedId)!;
       await page.bringToFront().catch(() => {});
-      await page.waitForTimeout(30).catch(() => {});
+      await this.syncScreencastTarget();
+      void this.emitScreencastSnapshot(page);
+      void this.broadcastMetaNow();
+      await page.waitForTimeout(20).catch(() => {});
       return this._getStateUnsafe({ skipScreenshot: options?.skipScreenshot });
     });
   }
@@ -5162,12 +6604,19 @@ class ChromiumManager {
       if (this.activePageId === resolvedId) {
         const remaining = Array.from(this.pages.keys());
         this.activePageId = remaining[remaining.length - 1];
+        this.lastScreencastBuffer = null;
         const activeP = this.pages.get(this.activePageId);
         if (activeP && !activeP.isClosed()) {
           await activeP.bringToFront().catch(() => {});
         }
       }
       await page.close().catch(() => {});
+      await this.syncScreencastTarget();
+      const activeP = this.pages.get(this.activePageId);
+      if (activeP && !activeP.isClosed()) {
+        void this.emitScreencastSnapshot(activeP);
+      }
+      void this.broadcastMetaNow();
       return this._getStateUnsafe({ skipScreenshot: options?.skipScreenshot });
     });
   }
@@ -5316,6 +6765,14 @@ class ChromiumManager {
         const exp = aeEl ? aeEl.getAttribute('aria-expanded') || '' : '';
         const chk = aeEl ? aeEl.getAttribute('aria-checked') || (aeEl as HTMLInputElement).checked || '' : '';
         const sel = aeEl ? aeEl.getAttribute('aria-selected') || '' : '';
+        const aeEditable =
+          aeEl &&
+          (aeEl.tagName === 'INPUT' ||
+            aeEl.tagName === 'TEXTAREA' ||
+            aeEl.tagName === 'SELECT' ||
+            aeEl.isContentEditable)
+            ? '1'
+            : '0';
         const val = aeEl && (aeEl.tagName === 'INPUT' || aeEl.tagName === 'TEXTAREA') ? String((aeEl as HTMLInputElement).value || '').slice(0, 40) : '';
         let aePath = '';
         let cur: Element | null = ae;
@@ -5327,12 +6784,17 @@ class ChromiumManager {
             idx++;
             sib = sib.previousElementSibling;
           }
-          aePath += `${cur.tagName}#${cur.id || ''}[${idx}]>`;
+          const safeId = (cur.id || '').replace(/:/g, '_');
+          aePath += `${cur.tagName}#${safeId}[${idx}]>`;
           cur = cur.parentElement;
           steps++;
         }
-        const aeName = aeEl ? (aeEl.getAttribute('name') || aeEl.getAttribute('placeholder') || aeEl.getAttribute('aria-label') || '').slice(0, 24) : '';
-        return `${w.__aiDomEpoch || 0}:${elCount}:${Math.round(window.scrollY || 0)}:${aePath}:${aeName}:${exp}:${chk}:${sel}:${val}`;
+        const aeName = aeEl
+          ? (aeEl.getAttribute('name') || aeEl.getAttribute('placeholder') || aeEl.getAttribute('aria-label') || '')
+              .replace(/:/g, ' ')
+              .slice(0, 24)
+          : '';
+        return `${w.__aiDomEpoch || 0}:${elCount}:${Math.round(window.scrollY || 0)}:${aePath}:${aeName}:${exp}:${chk}:${sel}:${aeEditable}:${val}`;
       }, fastPoll)
       .catch((err: any) => {
         const msg = String(err?.message || '');
@@ -5405,15 +6867,25 @@ class ChromiumManager {
     initialPagesCount: number,
     preDomSig: string,
     maxWaitMs: number = 140,
-    targetFrame?: any
+    targetFrame?: any,
+    ignoreNonInputFocusOnly: boolean = false
   ): Promise<boolean> {
     const start = Date.now();
     let step = 0;
-    // Strip static elCount when polling fast so __aiDomEpoch / scroll / focus diffs stay exact without getElementsByTagName('*')
+    // Strip static elCount (and optionally focus on non-editable buttons/divs) when polling fast
     const stripElCount = (sig: string): string => {
       if (!sig || sig === '__NAV__') return sig;
       const parts = sig.split('|f:');
-      const normMain = parts[0].replace(/^(\d+):\d+:/, '$1:0:');
+      const normalizeMain = (m: string): string => {
+        const fields = m.split(':');
+        if (fields.length >= 2) fields[1] = '0';
+        if (ignoreNonInputFocusOnly && fields.length >= 9 && fields[8] !== '1') {
+          fields[3] = '';
+          fields[4] = '';
+        }
+        return fields.join(':');
+      };
+      const normMain = normalizeMain(parts[0]);
       const normFrame = parts[1] ? parts[1].replace(/^(\d+):\d+:/, '$1:0:') : '';
       return normFrame ? `${normMain}|f:${normFrame}` : normMain;
     };
@@ -5428,7 +6900,7 @@ class ChromiumManager {
       }
       const sigNow = await this.readQuickDomSig(page, targetFrame, true);
       if (sigNow === '__NAV__') return true;
-      if (sigNow && sigNow !== baseSig) return true;
+      if (sigNow && stripElCount(sigNow) !== baseSig) return true;
     }
     return false;
   }
@@ -5566,6 +7038,8 @@ class ChromiumManager {
             cx?: number;
             cy?: number;
             isLinkOrCheck?: boolean;
+            needsHoverWake?: boolean;
+            directMouseHit?: boolean;
           } = await axEntry.frame
             .evaluate(
               ({ rKey, frameOffX, frameOffY }: { rKey: string; frameOffX: number; frameOffY: number }) => {
@@ -5582,31 +7056,61 @@ class ChromiumManager {
                 const isLinkOrCheck =
                   (tag === 'A' && rawEl.hasAttribute('href')) ||
                   (tag === 'INPUT' && (inpTp === 'checkbox' || inpTp === 'radio'));
+                const elCs = win.getComputedStyle(rawEl);
+                let isHoverHidden = Boolean(
+                  elCs &&
+                    (elCs.pointerEvents === 'none' ||
+                      Number(elCs.opacity) <= 0 ||
+                      elCs.visibility === 'hidden' ||
+                      elCs.visibility === 'collapse')
+                );
+                if (!isHoverHidden) {
+                  let ap: HTMLElement | null = rawEl.parentElement;
+                  for (let d = 0; d < 4 && ap && ap !== doc.body; d++) {
+                    const acs = win.getComputedStyle(ap);
+                    if (
+                      acs &&
+                      (acs.pointerEvents === 'none' ||
+                        Number(acs.opacity) <= 0 ||
+                        acs.visibility === 'hidden' ||
+                        acs.visibility === 'collapse')
+                    ) {
+                      isHoverHidden = true;
+                      break;
+                    }
+                    ap = ap.parentElement;
+                  }
+                }
                 let r = rawEl.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0 || r.bottom <= 4 || r.top >= docVh - 4 || r.right <= 4 || r.left >= docVw - 4) {
                   rawEl.scrollIntoView({ block: 'center', inline: 'nearest' });
                   r = rawEl.getBoundingClientRect();
                 }
-                if (r.width <= 0 || r.height <= 0) return { canMouseClick: false, isLinkOrCheck };
+                if (r.width <= 0 || r.height <= 0) return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden };
                 const visL = Math.max(0, r.left);
                 const visR = Math.min(docVw, r.right);
                 const visT = Math.max(0, r.top);
                 const visB = Math.min(docVh, r.bottom);
-                if (visR - visL < 2 || visB - visT < 2) return { canMouseClick: false, isLinkOrCheck };
+                if (visR - visL < 2 || visB - visT < 2) return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden };
                 const lcX = Math.max(1, Math.min(docVw - 1, Math.round((visL + visR) / 2)));
                 const lcY = Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)));
                 const visW = visR - visL;
-                const sampleXs = [
-                  lcX,
-                  Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.25))),
-                  Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.75))),
+                const visH = visB - visT;
+                const probePts: Array<[number, number]> = [
+                  [lcX, lcY],
+                  [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.25))), lcY],
+                  [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.75))), lcY],
+                  [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.25)))],
+                  [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.75)))],
                 ];
                 const rootNode = rawEl.getRootNode ? (rawEl.getRootNode() as Document | ShadowRoot) : doc;
                 const elArea = Math.max(1, r.width * r.height);
+                const OVERLAY_SEL =
+                  '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], .notion-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .ant-popover, .tippy-box';
 
-                for (let s = 0; s < sampleXs.length; s++) {
-                  const sx = sampleXs[s];
-                  const sy = lcY;
+                for (let s = 0; s < probePts.length; s++) {
+                  const sx = probePts[s][0];
+                  const sy = probePts[s][1];
                   let hit: Element | null = null;
                   try {
                     hit =
@@ -5616,25 +7120,55 @@ class ChromiumManager {
                   } catch {}
                   if (!hit) continue;
                   let ok = false;
+                  let directMouseHit = false;
                   const hitLabel = hit.tagName === 'LABEL' ? (hit as HTMLLabelElement) : (hit.closest ? (hit.closest('label') as HTMLLabelElement | null) : null);
+                  const hitOverlay: Element | null = typeof hit.closest === 'function' ? hit.closest(OVERLAY_SEL) : null;
                   if (hit === rawEl || rawEl.contains(hit)) {
                     ok = true;
+                    directMouseHit = true;
                   } else if (hitLabel && (hitLabel.control === rawEl || (rawEl.id && hitLabel.getAttribute('for') === rawEl.id))) {
                     ok = true;
+                    directMouseHit = true;
                   } else if (hit.contains(rawEl)) {
-                    const hr = hit.getBoundingClientRect();
-                    ok = hr.width * hr.height <= elArea * 2.4 && hr.width <= r.width * 1.8 + 20 && hr.height <= r.height * 1.8 + 20;
+                    if (isHoverHidden) {
+                      ok = true;
+                    } else if (!hitOverlay || hitOverlay.contains(rawEl)) {
+                      const hr = hit.getBoundingClientRect();
+                      ok =
+                        (hr.width * hr.height <= elArea * 2.4 && hr.width <= r.width * 1.8 + 20 && hr.height <= r.height * 1.8 + 20) ||
+                        (hr.height <= 90 && hr.width <= 520);
+                    }
                   } else if (rawEl.parentElement && rawEl.parentElement.contains(hit)) {
-                    const pr = rawEl.parentElement.getBoundingClientRect();
-                    ok = pr.width <= r.width * 1.8 + 20 && pr.height <= r.height * 1.8 + 20;
+                    if (isHoverHidden) {
+                      ok = true;
+                    } else if (!hitOverlay || hitOverlay.contains(rawEl)) {
+                      const pr = rawEl.parentElement.getBoundingClientRect();
+                      ok =
+                        (pr.width <= r.width * 1.8 + 20 && pr.height <= r.height * 1.8 + 20) ||
+                        (pr.height <= 90 && pr.width <= 520);
+                    }
+                  } else if (isHoverHidden) {
+                    if (!hitOverlay || hitOverlay.contains(rawEl)) {
+                      let anc: HTMLElement | null = rawEl.parentElement;
+                      for (let up = 0; up < 4 && anc && anc !== doc.body && anc !== doc.documentElement; up++) {
+                        if (anc.contains(hit)) {
+                          const ar = anc.getBoundingClientRect();
+                          if (ar.height <= 260 && ar.width <= docVw * 0.96) {
+                            ok = true;
+                          }
+                          break;
+                        }
+                        anc = anc.parentElement;
+                      }
+                    }
                   }
                   if (ok) {
                     const vx = Math.max(1, Math.min(1279, Math.round(sx + frameOffX)));
                     const vy = Math.max(1, Math.min(799, Math.round(sy + frameOffY)));
-                    return { canMouseClick: true, cx: vx, cy: vy, isLinkOrCheck };
+                    return { canMouseClick: true, cx: vx, cy: vy, isLinkOrCheck, needsHoverWake: isHoverHidden, directMouseHit };
                   }
                 }
-                return { canMouseClick: false, isLinkOrCheck };
+                return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden };
               },
               { rKey: refKey, frameOffX: offX, frameOffY: offY }
             )
@@ -5657,7 +7191,7 @@ class ChromiumManager {
             await new Promise((r) => setTimeout(r, 20));
             await page.mouse.up().catch(() => {});
             clicked = true;
-            changed = await this.waitFastSettle(page, preUrl, initialPagesCount, preDomSig, 140);
+            changed = await this.waitFastSettle(page, preUrl, initialPagesCount, preDomSig, 240, undefined, true);
           } else if (!hitCheck.stale) {
             if (hitCheck.canMouseClick && isChildFrame && typeof hitCheck.cx === 'number' && typeof hitCheck.cy === 'number') {
               const topIframeClear = await page
@@ -5677,13 +7211,44 @@ class ChromiumManager {
             }
 
             let usedMouse = false;
+            let clickSettleSig = preDomSig;
             if (hitCheck.canMouseClick && typeof hitCheck.cx === 'number' && typeof hitCheck.cy === 'number') {
-              await page.mouse.move(hitCheck.cx, hitCheck.cy, { steps: 1 }).catch(() => {});
-              await page.mouse.down().catch(() => {});
-              await new Promise((r) => setTimeout(r, 20));
-              await page.mouse.up().catch(() => {});
-              usedMouse = true;
-              clicked = true;
+              await page.mouse.move(hitCheck.cx, hitCheck.cy, { steps: hitCheck.needsHoverWake ? 2 : 1 }).catch(() => {});
+              let canProceedPointer = true;
+              if (hitCheck.needsHoverWake) {
+                await new Promise((r) => setTimeout(r, 40));
+                canProceedPointer = await axEntry.frame
+                  .evaluate((rKey: string) => {
+                    const t = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
+                    if (!t || !t.isConnected) return false;
+                    const cs = (t.ownerDocument?.defaultView || window).getComputedStyle(t);
+                    return Boolean(cs && cs.pointerEvents !== 'none' && cs.visibility !== 'hidden');
+                  }, refKey)
+                  .catch(() => false);
+              }
+              if (canProceedPointer) {
+                // Re-baseline DOM epoch after mouse.move so hover-highlight class changes don't make waitFastSettle skip waiting for async click effects
+                if (page.url() === preUrl && !this.hasRecentDocNavigation(page, 1200)) {
+                  const postMoveSig = await this.readQuickDomSig(page, axEntry.frame, true);
+                  if (postMoveSig && postMoveSig !== '__NAV__') clickSettleSig = postMoveSig;
+                }
+                await page.mouse.down().catch(() => {});
+                await new Promise((r) => setTimeout(r, 25));
+                await page.mouse.up().catch(() => {});
+                usedMouse = true;
+                clicked = true;
+              } else {
+                await axEntry.frame
+                  .evaluate((rKey: string) => {
+                    const t = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
+                    if (t) {
+                      if (typeof t.focus === 'function') t.focus();
+                      if (typeof t.click === 'function') t.click();
+                    }
+                  }, refKey)
+                  .catch(() => {});
+                clicked = true;
+              }
             } else {
               await axEntry.frame
                 .evaluate((rKey: string) => {
@@ -5698,24 +7263,41 @@ class ChromiumManager {
             }
 
             if (clicked) {
-              changed = await this.waitFastSettle(page, preUrl, initialPagesCount, preDomSig, 140, axEntry.frame);
+              changed = await this.waitFastSettle(page, preUrl, initialPagesCount, clickSettleSig, 260, axEntry.frame, true);
               if (!changed && !this.hasRecentDocNavigation(page, 1500)) {
                 const isTargetFocused = await axEntry.frame
-                  .evaluate((rKey: string) => {
-                    const t = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
-                    if (!t) return false;
-                    const doc = t.ownerDocument || document;
-                    let ae: Element | null = doc.activeElement;
-                    let d = 0;
-                    while (ae && (ae as HTMLElement).shadowRoot && (ae as HTMLElement).shadowRoot!.activeElement && d < 6) {
-                      d++;
-                      ae = (ae as HTMLElement).shadowRoot!.activeElement;
-                    }
-                    if (!ae || ae === doc.body) return false;
-                    if (ae === t || t.contains(ae)) return true;
-                    if (t.tagName === 'LABEL' && ((t as HTMLLabelElement).control === ae || (ae.id && t.getAttribute('for') === ae.id))) return true;
-                    return false;
-                  }, refKey)
+                  .evaluate(
+                    ({ rKey, allowAnyRoleFocus }: { rKey: string; allowAnyRoleFocus: boolean }) => {
+                      const t = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
+                      if (!t) return false;
+                      const doc = t.ownerDocument || document;
+                      let ae: Element | null = doc.activeElement;
+                      let d = 0;
+                      while (ae && (ae as HTMLElement).shadowRoot && (ae as HTMLElement).shadowRoot!.activeElement && d < 6) {
+                        d++;
+                        ae = (ae as HTMLElement).shadowRoot!.activeElement;
+                      }
+                      if (!ae || ae === doc.body) return false;
+                      const matched =
+                        ae === t ||
+                        t.contains(ae) ||
+                        (t.tagName === 'LABEL' && ((t as HTMLLabelElement).control === ae || (ae.id && t.getAttribute('for') === ae.id)));
+                      if (!matched) return false;
+                      if (allowAnyRoleFocus) return true;
+                      const aeEl = ae as HTMLElement;
+                      const role = (aeEl.getAttribute?.('role') || '').toLowerCase();
+                      return (
+                        aeEl.tagName === 'INPUT' ||
+                        aeEl.tagName === 'TEXTAREA' ||
+                        aeEl.tagName === 'SELECT' ||
+                        aeEl.isContentEditable ||
+                        role === 'textbox' ||
+                        role === 'searchbox' ||
+                        role === 'combobox'
+                      );
+                    },
+                    { rKey: refKey, allowAnyRoleFocus: Boolean(hitCheck.directMouseHit) }
+                  )
                   .catch(() => false);
                 if (isTargetFocused) changed = true;
               }
@@ -5724,6 +7306,7 @@ class ChromiumManager {
                 !isCanvasTarget &&
                 usedMouse &&
                 !hitCheck.isLinkOrCheck &&
+                !hitCheck.directMouseHit &&
                 !this.hasRecentDocNavigation(page, 1500)
               ) {
                 await axEntry.frame
@@ -5735,7 +7318,7 @@ class ChromiumManager {
                     }
                   }, refKey)
                   .catch(() => {});
-                changed = await this.waitFastSettle(page, preUrl, initialPagesCount, preDomSig, 110, axEntry.frame);
+                changed = await this.waitFastSettle(page, preUrl, initialPagesCount, clickSettleSig, 120, axEntry.frame, true);
               }
             }
           }
@@ -6012,11 +7595,39 @@ class ChromiumManager {
     return this.enqueueBrowserOp(() => this._clickUnsafe(target, options));
   }
 
+  private async captureClipPng(
+    page: Page,
+    clip: { x: number; y: number; width: number; height: number }
+  ): Promise<Buffer | null> {
+    try {
+      const vp = page.viewportSize() || { width: 1280, height: 800 };
+      const x = Math.max(0, Math.min(vp.width - 2, Math.round(clip.x)));
+      const y = Math.max(0, Math.min(vp.height - 2, Math.round(clip.y)));
+      const width = Math.max(2, Math.min(vp.width - x, Math.round(clip.width)));
+      const height = Math.max(2, Math.min(vp.height - y, Math.round(clip.height)));
+      return await page.screenshot({
+        type: 'png',
+        clip: { x, y, width, height },
+        animations: 'disabled',
+        timeout: 700,
+      });
+    } catch {
+      return null;
+    }
+  }
+
   private async _clickAtUnsafe(
     x: number,
     y: number,
     options?: { skipScreenshot?: boolean }
-  ): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
+  ): Promise<{
+    success: boolean;
+    message: string;
+    isCanvas?: boolean;
+    changed?: boolean;
+    canvasDiffRatio?: number;
+    state: RealBrowserState;
+  }> {
     await this.init();
     const page = await this.getActivePage();
     const stateOpts = { skipScreenshot: options?.skipScreenshot };
@@ -6104,6 +7715,15 @@ class ChromiumManager {
 
       const targetX = snapInfo.x;
       const targetY = snapInfo.y;
+      const canvasClip = snapInfo.isCanvas
+        ? {
+            x: Math.max(0, targetX - 110),
+            y: Math.max(0, targetY - 110),
+            width: 220,
+            height: 220,
+          }
+        : null;
+      const preCanvasPng = canvasClip ? await this.captureClipPng(page, canvasClip) : null;
 
       await page.mouse.move(targetX, targetY, { steps: 1 }).catch(() => {});
       await page.mouse.down().catch(() => {});
@@ -6111,6 +7731,14 @@ class ChromiumManager {
       await page.mouse.up().catch(() => {});
 
       let changed = await this.waitFastSettle(page, preUrl, initialPagesCount, preDomSig, 140);
+      let canvasDiffRatio: number | undefined;
+      if (canvasClip && preCanvasPng) {
+        if (!changed) await page.waitForTimeout(35).catch(() => {});
+        const postCanvasPng = await this.captureClipPng(page, canvasClip);
+        const diff = computePngPixelDiff(preCanvasPng, postCanvasPng);
+        canvasDiffRatio = diff.diffRatio;
+        if (diff.diffRatio >= 0.0008) changed = true;
+      }
 
       // Auto DOM .click() fallback if mouse click produced zero URL/tab/DOM/focus effect on a non-canvas target
       if (!changed && !snapInfo.isCanvas && page.url() === preUrl && !this.hasRecentDocNavigation(page, 1500)) {
@@ -6151,7 +7779,13 @@ class ChromiumManager {
         await newestPage.bringToFront().catch(() => {});
         await this.waitForDomReady(newestPage, 700);
         const state = await this._getStateUnsafe(stateOpts);
-        return { success: true, message: `Clicked coordinates (${targetX}, ${targetY}) and switched to new tab ${foundId}`, state };
+        return {
+          success: true,
+          isCanvas: snapInfo.isCanvas,
+          changed: true,
+          message: `Clicked coordinates (${targetX}, ${targetY}) and switched to new tab ${foundId}`,
+          state,
+        };
       }
 
       if (page.url() !== preUrl || this.hasRecentDocNavigation(page, 2000)) {
@@ -6164,18 +7798,34 @@ class ChromiumManager {
       if (!changed && !snapInfo.isCanvas && page.url() === preUrl) {
         return {
           success: false,
+          isCanvas: false,
+          changed: false,
           message: `Clicked coordinates (${targetX}, ${targetY})${snapNote} but page did not change`,
           state,
         };
       }
-      return { success: true, message: `Clicked coordinates (${targetX}, ${targetY})${snapNote}`, state };
+      return {
+        success: true,
+        isCanvas: snapInfo.isCanvas,
+        changed,
+        ...(canvasDiffRatio !== undefined ? { canvasDiffRatio } : {}),
+        message: `Clicked coordinates (${targetX}, ${targetY})${snapNote}${snapInfo.isCanvas ? (changed ? ' [canvas pixels updated]' : ' [canvas 0% pixel diff]') : ''}`,
+        state,
+      };
     } catch (err: any) {
       const state = await this._getStateUnsafe(stateOpts);
       return { success: false, message: `Coordinate click error: ${err.message}`, state };
     }
   }
 
-  public clickAt(x: number, y: number, options?: { skipScreenshot?: boolean }): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
+  public clickAt(x: number, y: number, options?: { skipScreenshot?: boolean }): Promise<{
+    success: boolean;
+    message: string;
+    isCanvas?: boolean;
+    changed?: boolean;
+    canvasDiffRatio?: number;
+    state: RealBrowserState;
+  }> {
     return this.enqueueBrowserOp(() => this._clickAtUnsafe(x, y, options));
   }
 
@@ -6692,7 +8342,7 @@ class ChromiumManager {
             let frameOff = { x: 0, y: 0 };
             if (!el) {
               for (const frame of page.frames()) {
-                if (frame === page.mainFrame()) continue;
+                if (frame === page.mainFrame() || frame.isDetached() || this.isNoisyAdFrameUrl(frame.url())) continue;
                 el = await frame.$(selector).catch(() => null);
                 if (el) {
                   try {
@@ -6729,13 +8379,40 @@ class ChromiumManager {
 
         const cx = Math.max(1, Math.min(vp.width - 2, Math.round(dx)));
         const cy = Math.max(1, Math.min(vp.height - 2, Math.round(dy)));
+        const isCanvasPt = await page
+          .evaluate(
+            ({ px, py }) => {
+              const hit = document.elementFromPoint(px, py) as HTMLElement | null;
+              return Boolean(hit && (hit.tagName === 'CANVAS' || hit.closest('canvas')));
+            },
+            { px: cx, py: cy }
+          )
+          .catch(() => false);
+        const canvasClip = isCanvasPt
+          ? { x: Math.max(0, cx - 100), y: Math.max(0, cy - 100), width: 200, height: 200 }
+          : null;
+        const preCanvasPng = canvasClip ? await this.captureClipPng(page, canvasClip) : null;
 
         await page.mouse.move(cx, cy, { steps: 3 });
         await page.mouse.dblclick(cx, cy, { delay: 45 });
-        await this.waitFastSettle(page, preUrl, initialPagesCount, preDomSig, 140);
+        let changed = await this.waitFastSettle(page, preUrl, initialPagesCount, preDomSig, 140);
+        let canvasDiffRatio: number | undefined;
+        if (canvasClip && preCanvasPng) {
+          const postCanvasPng = await this.captureClipPng(page, canvasClip);
+          const diff = computePngPixelDiff(preCanvasPng, postCanvasPng);
+          canvasDiffRatio = diff.diffRatio;
+          if (diff.diffRatio >= 0.0008) changed = true;
+        }
 
         const state = await this._getStateUnsafe(stateOpts);
-        return { success: true, message: `Double-clicked ${desc || `(${cx}, ${cy})`}`, state };
+        return {
+          success: true,
+          isCanvas: isCanvasPt,
+          changed,
+          ...(canvasDiffRatio !== undefined ? { canvasDiffRatio } : {}),
+          message: `Double-clicked ${desc || `(${cx}, ${cy})`}`,
+          state,
+        };
       } catch (err: any) {
         const state = await this._getStateUnsafe(stateOpts);
         return { success: false, message: `Double-click error: ${err.message}`, state };
@@ -6760,7 +8437,7 @@ class ChromiumManager {
           const hy = pt ? pt.y + pt.height / 2 : axEntry.fallbackPoint?.y;
           if (typeof hx === 'number' && typeof hy === 'number') {
             await page.mouse.move(hx, hy, { steps: 3 });
-            await page.waitForTimeout(25).catch(() => {});
+            await page.waitForTimeout(90).catch(() => {});
             const state = await this._getStateUnsafe(stateOpts);
             return { success: true, message: `Hovered over ${selector}`, state };
           }
@@ -6774,7 +8451,7 @@ class ChromiumManager {
             } else {
               await el.hover({ timeout: 3000 });
             }
-            await page.waitForTimeout(25).catch(() => {});
+            await page.waitForTimeout(90).catch(() => {});
             const state = await this._getStateUnsafe(stateOpts);
             return { success: true, message: `Hovered over ${selector}`, state };
           }
@@ -6785,6 +8462,579 @@ class ChromiumManager {
       } catch (err: any) {
         const state = await this._getStateUnsafe(stateOpts);
         return { success: false, message: `Hover error: ${err.message}`, state };
+      }
+    });
+  }
+
+  public hoverAt(
+    x: number,
+    y: number,
+    options?: { skipScreenshot?: boolean }
+  ): Promise<{
+    success: boolean;
+    x: number;
+    y: number;
+    cursor?: string;
+    isCanvas?: boolean;
+    hitTag?: string;
+    hitLabel?: string;
+    tooltipAppeared?: boolean;
+    canvasDiffRatio?: number;
+    message: string;
+    state: RealBrowserState;
+  }> {
+    return this.enqueueBrowserOp(async () => {
+      await this.init();
+      const page = await this.getActivePage();
+      const stateOpts = { skipScreenshot: options?.skipScreenshot };
+      const vp = page.viewportSize() || { width: 1280, height: 800 };
+      const cx = Math.max(1, Math.min(vp.width - 2, Math.round(x)));
+      const cy = Math.max(1, Math.min(vp.height - 2, Math.round(y)));
+
+      try {
+        const preDomSig = await this.readQuickDomSig(page);
+        const clip = {
+          x: Math.max(0, cx - 140),
+          y: Math.max(0, cy - 110),
+          width: 280,
+          height: 220,
+        };
+        const prePng = await this.captureClipPng(page, clip);
+
+        await page.mouse.move(cx, cy, { steps: 3 }).catch(() => {});
+        await page.waitForTimeout(115).catch(() => {});
+
+        const [probe, postDomSig, postPng] = await Promise.all([
+          page
+            .evaluate(
+              ({ px, py }) => {
+                const hit = document.elementFromPoint(px, py) as HTMLElement | null;
+                if (!hit) return { cursor: 'default', isCanvas: false, hitTag: '', hitLabel: '' };
+                const cs = window.getComputedStyle(hit);
+                const lbl =
+                  hit.getAttribute('aria-label') ||
+                  hit.getAttribute('title') ||
+                  (hit.tagName !== 'CANVAS' && hit.childElementCount <= 3 ? hit.textContent : '') ||
+                  '';
+                return {
+                  cursor: cs?.cursor || 'default',
+                  isCanvas: hit.tagName === 'CANVAS' || Boolean(hit.closest('canvas')),
+                  hitTag: hit.tagName.toLowerCase(),
+                  hitLabel: String(lbl || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+                };
+              },
+              { px: cx, py: cy }
+            )
+            .catch(() => ({ cursor: 'default', isCanvas: false, hitTag: '', hitLabel: '' })),
+          this.readQuickDomSig(page),
+          this.captureClipPng(page, clip),
+        ]);
+
+        const diff = computePngPixelDiff(prePng, postPng);
+        const tooltipAppeared = diff.diffRatio >= 0.0015 || postDomSig !== preDomSig;
+        const state = await this._getStateUnsafe(stateOpts);
+        return {
+          success: true,
+          x: cx,
+          y: cy,
+          cursor: probe.cursor,
+          isCanvas: probe.isCanvas,
+          hitTag: probe.hitTag,
+          hitLabel: probe.hitLabel,
+          tooltipAppeared,
+          canvasDiffRatio: diff.diffRatio,
+          message: `Hovered at (${cx}, ${cy}): cursor=${probe.cursor}, visualChanged=${tooltipAppeared ? 'YES' : 'no'}${probe.hitLabel ? `, over="${probe.hitLabel}"` : ''}`,
+          state,
+        };
+      } catch (err: any) {
+        const state = await this._getStateUnsafe(stateOpts);
+        return { success: false, x: cx, y: cy, message: `Hover error: ${err.message}`, state };
+      }
+    });
+  }
+
+  public zoomInspect(
+    x: number,
+    y: number,
+    radius: number = 160,
+    options?: { skipScreenshot?: boolean }
+  ): Promise<{
+    success: boolean;
+    x: number;
+    y: number;
+    clip: { x: number; y: number; width: number; height: number };
+    zoomImageBase64: string;
+    message: string;
+    state: RealBrowserState;
+  }> {
+    return this.enqueueBrowserOp(async () => {
+      await this.init();
+      const page = await this.getActivePage();
+      const vp = page.viewportSize() || { width: 1280, height: 800 };
+      const r = Math.max(80, Math.min(260, Math.round(radius || 160)));
+      const cx = Math.max(1, Math.min(vp.width - 2, Math.round(x)));
+      const cy = Math.max(1, Math.min(vp.height - 2, Math.round(y)));
+
+      const desiredW = Math.min(vp.width, r * 2);
+      const desiredH = Math.min(vp.height, r * 2);
+      const clipX = Math.max(0, Math.min(vp.width - desiredW, cx - Math.round(desiredW / 2)));
+      const clipY = Math.max(0, Math.min(vp.height - desiredH, cy - Math.round(desiredH / 2)));
+      const clip = { x: clipX, y: clipY, width: desiredW, height: desiredH };
+
+      const rawPng = await this.captureClipPng(page, clip);
+      const zoomImageBase64 = rawPng
+        ? renderZoomGridPngDataUrl(rawPng, {
+            clipX,
+            clipY,
+            targetX: cx,
+            targetY: cy,
+            scale: 2,
+          })
+        : '';
+
+      const state = await this._getStateUnsafe({ skipScreenshot: options?.skipScreenshot });
+      if (!zoomImageBase64) {
+        return {
+          success: false,
+          x: cx,
+          y: cy,
+          clip,
+          zoomImageBase64: '',
+          message: `Failed to capture zoomed region around (${cx}, ${cy})`,
+          state,
+        };
+      }
+      return {
+        success: true,
+        x: cx,
+        y: cy,
+        clip,
+        zoomImageBase64,
+        message: `Captured 2x zoomed crop (${clip.width}x${clip.height} at x=${clipX}..${clipX + clip.width}, y=${clipY}..${clipY + clip.height}) with 20px viewport coordinate grid centered at (${cx}, ${cy}).`,
+        state,
+      };
+    });
+  }
+
+  private async focusTargetForClipboard(page: Page, target?: string): Promise<{ ok: boolean; error?: string }> {
+    const sel = String(target || '').trim();
+    if (!sel) return { ok: true };
+    const axId = this.normalizeTargetId(sel);
+    const axEntry = this.axTargetMap.get(axId);
+    if (/^el-\d+$/i.test(axId) && !axEntry) {
+      return { ok: false, error: `Target ${sel} not found in current viewport elements` };
+    }
+    if (axEntry) {
+      const box = await this.resolveAxEntryBox(page, axEntry);
+      if (box && box.width > 0 && box.height > 0) {
+        const tx = Math.max(1, Math.min(1278, Math.round(box.x + box.width / 2)));
+        const ty = Math.max(1, Math.min(798, Math.round(box.y + box.height / 2)));
+        await page.mouse.click(tx, ty).catch(() => {});
+        await page.waitForTimeout(25).catch(() => {});
+        return { ok: true };
+      }
+      if (axEntry.fallbackPoint) {
+        await page.mouse.click(axEntry.fallbackPoint.x, axEntry.fallbackPoint.y).catch(() => {});
+        await page.waitForTimeout(25).catch(() => {});
+        return { ok: true };
+      }
+    }
+    const el = await page.$(sel).catch(() => null);
+    if (el) {
+      await el.click({ timeout: 1500 }).catch(() => {});
+      return { ok: true };
+    }
+    return { ok: false, error: `Target "${sel}" could not be focused` };
+  }
+
+  private async writeClipboardPayload(
+    page: Page,
+    data: string,
+    format: 'tsv' | 'html' | 'svg' | 'text'
+  ): Promise<{ usedNativeClipboard: boolean }> {
+    const normalized = String(data ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const ok = await page
+      .evaluate(
+        async ({ text, fmt }) => {
+          try {
+            if (!navigator.clipboard) return false;
+            if (fmt === 'html' && typeof ClipboardItem !== 'undefined' && typeof navigator.clipboard.write === 'function') {
+              const plainFallback = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() || text;
+              const item = new ClipboardItem({
+                'text/html': new Blob([text], { type: 'text/html' }),
+                'text/plain': new Blob([plainFallback], { type: 'text/plain' }),
+              });
+              await navigator.clipboard.write([item]);
+              return true;
+            }
+            if (fmt === 'svg' && typeof ClipboardItem !== 'undefined' && typeof navigator.clipboard.write === 'function') {
+              try {
+                const item = new ClipboardItem({
+                  'image/svg+xml': new Blob([text], { type: 'image/svg+xml' }),
+                  'text/plain': new Blob([text], { type: 'text/plain' }),
+                });
+                await navigator.clipboard.write([item]);
+                return true;
+              } catch {
+                await navigator.clipboard.writeText(text);
+                return true;
+              }
+            }
+            if (typeof navigator.clipboard.writeText === 'function') {
+              await navigator.clipboard.writeText(text);
+              return true;
+            }
+          } catch {}
+          return false;
+        },
+        { text: normalized, fmt: format }
+      )
+      .catch(() => false);
+    return { usedNativeClipboard: Boolean(ok) };
+  }
+
+  public pasteData(
+    params: {
+      data: string;
+      format?: 'tsv' | 'html' | 'svg' | 'text';
+      target?: string;
+    },
+    options?: { skipScreenshot?: boolean }
+  ): Promise<{
+    success: boolean;
+    format: string;
+    pastedChars: number;
+    rowsCount: number;
+    colsCount: number;
+    changed: boolean;
+    canvasDiffRatio?: number;
+    message: string;
+    state: RealBrowserState;
+  }> {
+    return this.enqueueBrowserOp(async () => {
+      await this.init();
+      const page = await this.getActivePage();
+      const stateOpts = { skipScreenshot: options?.skipScreenshot };
+      const format = params?.format || 'text';
+      const rawData = String(params?.data ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+      if (!rawData) {
+        const state = await this._getStateUnsafe(stateOpts);
+        return {
+          success: false,
+          format,
+          pastedChars: 0,
+          rowsCount: 0,
+          colsCount: 0,
+          changed: false,
+          message: 'paste_data requires non-empty data/value.',
+          state,
+        };
+      }
+
+      try {
+        if (this.context) {
+          await this.context.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
+        }
+        const focusRes = await this.focusTargetForClipboard(page, params.target);
+        if (!focusRes.ok) {
+          const state = await this._getStateUnsafe(stateOpts);
+          return {
+            success: false,
+            format,
+            pastedChars: 0,
+            rowsCount: 0,
+            colsCount: 0,
+            changed: false,
+            message: focusRes.error || 'Failed to focus paste target',
+            state,
+          };
+        }
+
+        const preDomSig = await this.readQuickDomSig(page);
+        const vp = page.viewportSize() || { width: 1280, height: 800 };
+        const hasCanvasEl = await page.evaluate(() => Boolean(document.querySelector('canvas'))).catch(() => false);
+        const fullClip = { x: 0, y: 0, width: vp.width, height: vp.height };
+        const prePng = hasCanvasEl ? await this.captureClipPng(page, fullClip) : null;
+
+        const { usedNativeClipboard } = await this.writeClipboardPayload(page, rawData, format);
+        const pasteShortcut = process.platform === 'darwin' ? 'Meta+v' : 'Control+v';
+
+        if (usedNativeClipboard) {
+          await page.keyboard.press(pasteShortcut);
+        } else if (format === 'tsv' || format === 'text') {
+          const rows = rawData.split('\n');
+          for (let r = 0; r < rows.length; r++) {
+            const cols = rows[r].split('\t');
+            for (let c = 0; c < cols.length; c++) {
+              if (cols[c]) await page.keyboard.insertText(cols[c]);
+              if (c < cols.length - 1) await page.keyboard.press('Tab');
+            }
+            if (r < rows.length - 1) await page.keyboard.press('Enter');
+          }
+        } else {
+          await page.keyboard.insertText(rawData.slice(0, 4000));
+        }
+
+        await page.waitForTimeout(160).catch(() => {});
+        const postDomSig = await this.readQuickDomSig(page);
+        let changed = postDomSig !== preDomSig;
+        let canvasDiffRatio: number | undefined;
+        if (hasCanvasEl && prePng) {
+          const postPng = await this.captureClipPng(page, fullClip);
+          const diff = computePngPixelDiff(prePng, postPng);
+          canvasDiffRatio = diff.diffRatio;
+          if (diff.diffRatio >= 0.0005) changed = true;
+        }
+
+        const rowsCount = rawData.split('\n').length;
+        const colsCount = Math.max(...rawData.split('\n').map((r) => r.split('\t').length));
+        const state = await this._getStateUnsafe(stateOpts);
+        return {
+          success: true,
+          format,
+          pastedChars: rawData.length,
+          rowsCount,
+          colsCount,
+          changed,
+          ...(canvasDiffRatio !== undefined ? { canvasDiffRatio } : {}),
+          message: `Pasted ${format.toUpperCase()} payload (${rawData.length} chars, ${rowsCount}x${colsCount}) via ${usedNativeClipboard ? 'native clipboard' : 'keyboard fallback'}`,
+          state,
+        };
+      } catch (err: any) {
+        const state = await this._getStateUnsafe(stateOpts);
+        return {
+          success: false,
+          format,
+          pastedChars: 0,
+          rowsCount: 0,
+          colsCount: 0,
+          changed: false,
+          message: `paste_data error: ${err.message}`,
+          state,
+        };
+      }
+    });
+  }
+
+  public copyRead(
+    params?: { selectAll?: boolean; target?: string },
+    options?: { skipScreenshot?: boolean }
+  ): Promise<{
+    success: boolean;
+    copiedText: string;
+    charCount: number;
+    lineCount: number;
+    message: string;
+    state: RealBrowserState;
+  }> {
+    return this.enqueueBrowserOp(async () => {
+      await this.init();
+      const page = await this.getActivePage();
+      const stateOpts = { skipScreenshot: options?.skipScreenshot };
+
+      try {
+        if (this.context) {
+          await this.context.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
+        }
+        if (params?.target) {
+          const focusRes = await this.focusTargetForClipboard(page, params.target);
+          if (!focusRes.ok) {
+            const state = await this._getStateUnsafe(stateOpts);
+            return {
+              success: false,
+              copiedText: '',
+              charCount: 0,
+              lineCount: 0,
+              message: focusRes.error || 'Failed to focus copy target',
+              state,
+            };
+          }
+        }
+
+        const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
+        // Clear clipboard sentinel first so stale clipboard contents aren't mistaken for newly copied data
+        await page
+          .evaluate(async () => {
+            try {
+              if (navigator.clipboard?.writeText) await navigator.clipboard.writeText('');
+            } catch {}
+          })
+          .catch(() => {});
+
+        if (params?.selectAll) {
+          await page.keyboard.press(`${mod}+a`);
+          await page.waitForTimeout(45).catch(() => {});
+        }
+        await page.keyboard.press(`${mod}+c`);
+        await page.waitForTimeout(70).catch(() => {});
+
+        const copiedText = await page
+          .evaluate(async () => {
+            try {
+              if (navigator.clipboard?.readText) {
+                return (await navigator.clipboard.readText()) || '';
+              }
+            } catch {}
+            return String(window.getSelection?.()?.toString() || '');
+          })
+          .catch(() => '');
+
+        const state = await this._getStateUnsafe(stateOpts);
+        const lineCount = copiedText ? copiedText.split(/\r?\n/).length : 0;
+        const preview = copiedText.replace(/\r?\n/g, ' | ').slice(0, 180);
+        return {
+          success: copiedText.length > 0,
+          copiedText,
+          charCount: copiedText.length,
+          lineCount,
+          message:
+            copiedText.length > 0
+              ? `Copied ${copiedText.length} chars (${lineCount} line(s)): "${preview}${copiedText.length > 180 ? '…' : ''}"`
+              : 'Copy executed, but clipboard returned empty (no active selection or empty cell/region).',
+          state,
+        };
+      } catch (err: any) {
+        const state = await this._getStateUnsafe(stateOpts);
+        return {
+          success: false,
+          copiedText: '',
+          charCount: 0,
+          lineCount: 0,
+          message: `copy_read error: ${err.message}`,
+          state,
+        };
+      }
+    });
+  }
+
+  public runMacro(
+    steps: MacroStep[],
+    options?: { skipScreenshot?: boolean }
+  ): Promise<{
+    success: boolean;
+    stepsExecuted: number;
+    changed: boolean;
+    canvasDiffRatio?: number;
+    message: string;
+    state: RealBrowserState;
+  }> {
+    return this.enqueueBrowserOp(async () => {
+      await this.init();
+      const page = await this.getActivePage();
+      const stateOpts = { skipScreenshot: options?.skipScreenshot };
+      const list = Array.isArray(steps) ? steps.slice(0, 40) : [];
+
+      if (list.length === 0) {
+        const state = await this._getStateUnsafe(stateOpts);
+        return { success: false, stepsExecuted: 0, changed: false, message: 'run_macro requires at least 1 step.', state };
+      }
+
+      const vp = page.viewportSize() || { width: 1280, height: 800 };
+      const clampX = (v: any) => Math.max(1, Math.min(vp.width - 2, Math.round(Number(v || 0))));
+      const clampY = (v: any) => Math.max(1, Math.min(vp.height - 2, Math.round(Number(v || 0))));
+      const preDomSig = await this.readQuickDomSig(page);
+      const hasCanvasEl = await page.evaluate(() => Boolean(document.querySelector('canvas'))).catch(() => false);
+      const fullClip = { x: 0, y: 0, width: vp.width, height: vp.height };
+      const prePng = hasCanvasEl ? await this.captureClipPng(page, fullClip) : null;
+      const deadline = Date.now() + 12000;
+      let executed = 0;
+
+      try {
+        if (this.context && list.some((s) => s.op === 'paste_data')) {
+          await this.context.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
+        }
+
+        for (const step of list) {
+          if (Date.now() > deadline) break;
+          if (!step || !step.op) continue;
+
+          if (step.op === 'click_at' && typeof step.x === 'number' && typeof step.y === 'number') {
+            const cx = clampX(step.x);
+            const cy = clampY(step.y);
+            await page.mouse.move(cx, cy, { steps: 1 });
+            await page.mouse.click(cx, cy);
+          } else if (step.op === 'double_click_at' && typeof step.x === 'number' && typeof step.y === 'number') {
+            const cx = clampX(step.x);
+            const cy = clampY(step.y);
+            await page.mouse.move(cx, cy, { steps: 1 });
+            await page.mouse.dblclick(cx, cy, { delay: 35 });
+          } else if (step.op === 'drag') {
+            const pts = Array.isArray(step.path) && step.path.length >= 2
+              ? step.path.slice(0, 60).map((p) => ({ x: clampX(p.x), y: clampY(p.y) }))
+              : typeof step.from_x === 'number' && typeof step.from_y === 'number' && typeof step.x === 'number' && typeof step.y === 'number'
+                ? [{ x: clampX(step.from_x), y: clampY(step.from_y) }, { x: clampX(step.x), y: clampY(step.y) }]
+                : [];
+            if (pts.length >= 2) {
+              await page.mouse.move(pts[0].x, pts[0].y, { steps: 2 });
+              await page.mouse.down({ button: 'left' });
+              for (let i = 1; i < pts.length; i++) {
+                await page.mouse.move(pts[i].x, pts[i].y, { steps: 6 });
+              }
+              await page.mouse.up({ button: 'left' });
+            }
+          } else if (step.op === 'type' && typeof step.value === 'string') {
+            const txt = String(step.value).replace(/\r/g, '');
+            if (txt.includes('\t') || txt.includes('\n')) {
+              const rows = txt.split('\n');
+              for (let r = 0; r < rows.length; r++) {
+                const cols = rows[r].split('\t');
+                for (let c = 0; c < cols.length; c++) {
+                  if (cols[c]) await page.keyboard.insertText(cols[c]);
+                  if (c < cols.length - 1) await page.keyboard.press('Tab');
+                }
+                if (r < rows.length - 1) await page.keyboard.press('Enter');
+              }
+            } else if (txt.length > 0) {
+              await page.keyboard.insertText(txt);
+            }
+          } else if (step.op === 'press_key' && typeof step.key === 'string') {
+            await page.keyboard.press(this.normalizeKeyboardShortcut(step.key));
+          } else if (step.op === 'paste_data' && typeof step.value === 'string') {
+            const fmt = step.format || 'text';
+            const { usedNativeClipboard } = await this.writeClipboardPayload(page, step.value, fmt);
+            const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
+            if (usedNativeClipboard) {
+              await page.keyboard.press(`${mod}+v`);
+            } else {
+              await page.keyboard.insertText(step.value.slice(0, 4000));
+            }
+          } else if (step.op === 'wait_ms') {
+            const ms = Math.max(10, Math.min(1000, Math.round(Number(step.ms || 80))));
+            await page.waitForTimeout(ms);
+          }
+          executed++;
+        }
+
+        await page.waitForTimeout(120).catch(() => {});
+        const postDomSig = await this.readQuickDomSig(page);
+        let changed = postDomSig !== preDomSig;
+        let canvasDiffRatio: number | undefined;
+        if (hasCanvasEl && prePng) {
+          const postPng = await this.captureClipPng(page, fullClip);
+          const diff = computePngPixelDiff(prePng, postPng);
+          canvasDiffRatio = diff.diffRatio;
+          if (diff.diffRatio >= 0.0005) changed = true;
+        }
+
+        const state = await this._getStateUnsafe(stateOpts);
+        return {
+          success: executed > 0,
+          stepsExecuted: executed,
+          changed,
+          ...(canvasDiffRatio !== undefined ? { canvasDiffRatio } : {}),
+          message: `Executed ${executed}/${list.length} macro step(s)${canvasDiffRatio !== undefined ? ` (canvas diff=${(canvasDiffRatio * 100).toFixed(2)}%)` : ''}`,
+          state,
+        };
+      } catch (err: any) {
+        const state = await this._getStateUnsafe(stateOpts);
+        return {
+          success: false,
+          stepsExecuted: executed,
+          changed: false,
+          message: `run_macro error after ${executed} steps: ${err.message}`,
+          state,
+        };
       }
     });
   }
@@ -7007,7 +9257,7 @@ class ChromiumManager {
         let cssFrame: any = page.mainFrame();
         if (!cssHandle) {
           for (const frame of page.frames()) {
-            if (frame === page.mainFrame()) continue;
+            if (frame === page.mainFrame() || frame.isDetached() || this.isNoisyAdFrameUrl(frame.url())) continue;
             cssHandle = await frame.$(ref).catch(() => null);
             if (cssHandle) {
               cssFrame = frame;
@@ -7213,6 +9463,22 @@ class ChromiumManager {
         const preDomSig = await this.readQuickDomSig(page);
         const preProbe = await sampleCanvasAt(startPt.x, startPt.y);
 
+        let dragClip: { x: number; y: number; width: number; height: number } | null = null;
+        let preDragPng: Buffer | null = null;
+        if (preProbe.isCanvas && !preProbe.pixelSig) {
+          const minX = Math.max(0, Math.min(...waypoints.map((p) => p.x)) - 40);
+          const maxX = Math.min(vp.width, Math.max(...waypoints.map((p) => p.x)) + 40);
+          const minY = Math.max(0, Math.min(...waypoints.map((p) => p.y)) - 40);
+          const maxY = Math.min(vp.height, Math.max(...waypoints.map((p) => p.y)) + 40);
+          dragClip = {
+            x: minX,
+            y: minY,
+            width: Math.max(40, maxX - minX),
+            height: Math.max(40, maxY - minY),
+          };
+          preDragPng = await this.captureClipPng(page, dragClip);
+        }
+
         // 3. Execute real trusted Chromium pointer drag / continuous stroke
         let mousePressed = false;
         try {
@@ -7265,9 +9531,19 @@ class ChromiumManager {
           }
         }
 
+        let canvasDiffRatio: number | undefined;
+        let webglPixelChanged = false;
+        if (dragClip && preDragPng) {
+          const postDragPng = await this.captureClipPng(page, dragClip);
+          const diff = computePngPixelDiff(preDragPng, postDragPng);
+          canvasDiffRatio = diff.diffRatio;
+          webglPixelChanged = diff.diffRatio >= 0.0005;
+        }
+
         let changed =
           postDomSig !== preDomSig ||
           boxMoved ||
+          webglPixelChanged ||
           (preProbe.valueSig !== '' && postProbe.valueSig !== preProbe.valueSig) ||
           (preProbe.pixelSig !== '' && postProbe.pixelSig !== preProbe.pixelSig);
 
@@ -7333,8 +9609,9 @@ class ChromiumManager {
         return {
           success: true,
           message: desc,
-          changed: changed || isCanvasStroke,
+          changed: changed || (isCanvasStroke && canvasDiffRatio === undefined),
           isCanvasStroke,
+          ...(canvasDiffRatio !== undefined ? { canvasDiffRatio } : {}),
           state,
         };
       } catch (err: any) {
@@ -7377,6 +9654,14 @@ class ChromiumManager {
           const state = await this._getStateUnsafe(stateOpts);
           return { success: false, message: `Target ${selector} not found in current viewport elements`, state };
         }
+        if (axEntry && axEntry.role === 'canvas') {
+          const state = await this._getStateUnsafe(stateOpts);
+          return {
+            success: false,
+            message: `${selector} is a <canvas>, not a text field. Focus a Name Box/editor or click a cell first, then call type WITHOUT target (or use paste_data).`,
+            state,
+          };
+        }
 
         let didType = false;
         let verifyFailureReason: string | null = null;
@@ -7394,7 +9679,10 @@ class ChromiumManager {
         const initialPagesForType = this.context?.pages().length || 1;
         const preDomSigForType = submit ? await this.readQuickDomSig(page) : '';
 
-        const isDeepActiveEditable = async (): Promise<boolean> => {
+        const inspectActiveEditableState = async (): Promise<{
+          safeToSelectAll: boolean;
+          isRichBlockEditor: boolean;
+        }> => {
           return page
             .evaluate(() => {
               let ae: Element | null = document.activeElement;
@@ -7413,34 +9701,58 @@ class ChromiumManager {
                       continue;
                     }
                   } catch {
-                    return true; // cross-origin iframe holds focus
+                    return { safeToSelectAll: true, isRichBlockEditor: false }; // cross-origin iframe holds focus
                   }
                 }
                 break;
               }
-              if (!ae) return false;
+              if (!ae) return { safeToSelectAll: false, isRichBlockEditor: false };
               const t = ae.tagName;
-              if (t === 'TEXTAREA' || (ae as HTMLElement).isContentEditable) return true;
+              const isCe = (ae as HTMLElement).isContentEditable;
+              let isRichBlockEditor = false;
+              if (isCe) {
+                const ar = ae.getBoundingClientRect();
+                const existingLen = String(ae.textContent || '').trim().length;
+                const hasBlockRoot =
+                  ae.matches('.ProseMirror, [data-slate-editor], [data-lexical-editor], .ql-editor, .bn-editor, .notion-page-content') ||
+                  Boolean(ae.closest('.ProseMirror, [data-slate-editor], [data-lexical-editor], [data-block-id], .notion-page-content, .bn-editor'));
+                const hasBlockKids = Boolean(ae.querySelector('p, div, h1, h2, h3, li, blockquote, [data-block-id]'));
+                isRichBlockEditor = hasBlockRoot || (hasBlockKids && existingLen > 0) || ar.height >= 72 || existingLen > 80;
+              }
+              if (t === 'TEXTAREA' || isCe) return { safeToSelectAll: true, isRichBlockEditor };
               if (t === 'INPUT') {
                 const tp = String((ae as HTMLInputElement).type || 'text').toLowerCase();
-                return tp !== 'hidden' && tp !== 'submit' && tp !== 'button' && tp !== 'reset' && tp !== 'image';
+                const ok = tp !== 'hidden' && tp !== 'submit' && tp !== 'button' && tp !== 'reset' && tp !== 'image';
+                return { safeToSelectAll: ok, isRichBlockEditor: false };
               }
               const role = (ae.getAttribute('role') || '').toLowerCase();
-              return role === 'textbox' || role === 'searchbox' || role === 'combobox';
+              return { safeToSelectAll: role === 'textbox' || role === 'searchbox' || role === 'combobox', isRichBlockEditor: false };
             })
-            .catch(() => false);
+            .catch(() => ({ safeToSelectAll: false, isRichBlockEditor: false }));
         };
 
+        const looksLikeCommandTrigger =
+          !submit &&
+          safeText.trim().length > 0 &&
+          safeText.trim().length <= 40 &&
+          /^(?:\/|@|\[\[|#)/.test(safeText.trim());
+
         const dispatchTextKeys = async (textToType: string, allowClearShortcut: boolean = true) => {
-          if (shouldClear && allowClearShortcut) {
-            const safeToSelectAll = await isDeepActiveEditable();
-            if (safeToSelectAll) {
+          const activeEdState = await inspectActiveEditableState();
+          // Never wipe an existing multi-block / rich contenteditable editor unless caller EXPLICITLY passed clear: true
+          const effectiveShouldClear =
+            shouldClear &&
+            allowClearShortcut &&
+            (!activeEdState.isRichBlockEditor || options?.clear === true);
+
+          if (effectiveShouldClear) {
+            if (activeEdState.safeToSelectAll) {
               await page.keyboard.press(selectAllShortcut).catch(() => {});
               await page.keyboard.press('Backspace').catch(() => {});
               if (textToType.length > 0) {
                 await new Promise((res) => setTimeout(res, 10));
               }
-              if (textToType.length === 0) {
+              if (textToType.length === 0 && !activeEdState.isRichBlockEditor) {
                 await page
                   .evaluate(() => {
                     let ae: Element | null = document.activeElement;
@@ -7468,18 +9780,28 @@ class ChromiumManager {
                   .catch(() => {});
               }
             }
-          } else if (!shouldClear && textToType.length > 0 && !textToType.includes('\t')) {
+          } else if (textToType.length > 0 && !textToType.includes('\t')) {
             await page.keyboard.press('End').catch(() => {});
           }
+
+          const typeSingleSegment = async (seg: string) => {
+            if (!seg) return;
+            const segIsTrigger = /^(?:\/|@|\[\[|#)/.test(seg.trimStart());
+            if (segIsTrigger && seg.length <= 40) {
+              await page.keyboard.type(seg, { delay: 14 });
+            } else if (seg.length > 3) {
+              await page.keyboard.insertText(seg);
+            } else {
+              await page.keyboard.type(seg, { delay: 0 });
+            }
+          };
 
           if (textToType.includes('\t') || textToType.includes('\n')) {
             const rows = textToType.split('\n');
             for (let r = 0; r < rows.length; r++) {
               const cols = rows[r].split('\t');
               for (let c = 0; c < cols.length; c++) {
-                if (cols[c]) {
-                  await page.keyboard.insertText(cols[c]);
-                }
+                await typeSingleSegment(cols[c]);
                 if (c < cols.length - 1) {
                   await page.keyboard.press('Tab');
                   await new Promise((res) => setTimeout(res, 15));
@@ -7490,10 +9812,8 @@ class ChromiumManager {
                 await new Promise((res) => setTimeout(res, 15));
               }
             }
-          } else if (textToType.length > 3) {
-            await page.keyboard.insertText(textToType);
-          } else if (textToType.length > 0) {
-            await page.keyboard.type(textToType, { delay: 0 });
+          } else {
+            await typeSingleSegment(textToType);
           }
         };
 
@@ -7674,16 +9994,16 @@ class ChromiumManager {
               await new Promise((r) => setTimeout(r, 25));
               await page.mouse.up().catch(() => {});
               await page.waitForTimeout(20).catch(() => {});
-              const hasEdAfterFbClick = await isDeepActiveEditable();
+              const hasEdAfterFbClick = (await inspectActiveEditableState()).safeToSelectAll;
               if (!hasEdAfterFbClick) {
                 await page
                   .evaluate(({ px, py }) => {
                     const hit = document.elementFromPoint(px, py) as HTMLElement | null;
                     if (!hit) return;
                     const inp =
-                      (hit.matches && hit.matches('input, textarea, [contenteditable="true"]')
+                      (hit.matches && hit.matches('input, textarea, [contenteditable]:not([contenteditable="false"])')
                         ? hit
-                        : hit.querySelector('input:not([type="hidden"]), textarea, [contenteditable="true"]')) as HTMLElement | null;
+                        : hit.querySelector('input:not([type="hidden"]), textarea, [contenteditable]:not([contenteditable="false"])')) as HTMLElement | null;
                     if (inp && typeof inp.focus === 'function') inp.focus();
                   }, { px: axEntry.fallbackPoint.x, py: axEntry.fallbackPoint.y })
                   .catch(() => {});
@@ -8443,13 +10763,18 @@ class ChromiumManager {
             await page.waitForTimeout(35).catch(() => {});
             await page.keyboard.press('Enter').catch(() => {});
             await this.waitFastSettle(page, preUrlForType, initialPagesForType, preDomSigForType, 220);
-          } else if (targetLooksLikeCombobox && safeText.trim().length > 0 && !safeText.includes('\t') && !safeText.includes('\n')) {
-            // Early-exit observer for async autocomplete listboxes (exits immediately once options appear, max 420ms)
+          } else if (
+            (targetLooksLikeCombobox || looksLikeCommandTrigger) &&
+            safeText.trim().length > 0 &&
+            !safeText.includes('\t') &&
+            !safeText.includes('\n')
+          ) {
+            // Early-exit observer for async autocomplete listboxes & SaaS slash/mention portals (max 420ms)
             const popupDeadline = Date.now() + 420;
             while (Date.now() < popupDeadline) {
               const snapNow = await this.readActiveControlSnapshot(page);
               if (snapNow.hasOpenListbox && snapNow.optionCount > 0) break;
-              if (Date.now() - popupDeadline + 420 >= 160 && !snapNow.isCombobox) break;
+              if (!looksLikeCommandTrigger && Date.now() - popupDeadline + 420 >= 160 && !snapNow.isCombobox) break;
               await new Promise((r) => setTimeout(r, 45));
             }
           } else {
@@ -9663,7 +11988,13 @@ class ChromiumManager {
         console.warn('[Patchright Engine] Failed clearing persistent profile directory:', err?.message || err);
       }
 
+      this.screencastPage = null;
+      this.screencastCdp = null;
+      this.lastScreencastBuffer = null;
+
       await this.init();
+      void this.syncScreencastTarget();
+      this.scheduleBroadcastMeta();
       return this._getStateUnsafe();
     });
   }

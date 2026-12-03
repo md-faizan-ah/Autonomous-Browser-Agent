@@ -2,19 +2,27 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import http from 'http';
+import { WebSocketServer, WebSocket } from 'ws';
 import dotenv from 'dotenv';
 import path from 'path';
 import AdmZip from 'adm-zip';
 import { chromiumManager } from './chromiumManager.ts';
 import { extensionManager } from './extensionManager.ts';
 import { llmGateway, LlmDiagnosticError, type LlmTurnMessage } from './llmProvider.ts';
-import type { ActionReceipt } from './src/types/browser.ts';
+import type { ActionReceipt, UiProfile } from './src/types/browser.ts';
 import {
   isGenericSearchHost,
   validateNavigationUrlProvenance,
   buildActionReceipt,
   parseAxtSnapshot,
 } from './actionVerification.ts';
+import {
+  createCoreAuthMiddleware,
+  getCoreAuthConfig,
+  isAllowedOrigin,
+  verifyCoreWsUpgrade,
+} from './coreAuth.ts';
+import { beginAgentTask, getActivityStatus, markActivity } from './coreActivity.ts';
 
 dotenv.config();
 
@@ -28,10 +36,13 @@ app.use(express.json({ limit: '25mb' }));
 app.use((req, res, next) => {
   res.removeHeader('X-Frame-Options');
   const origin = req.headers.origin;
+  const { allowedOrigins } = getCoreAuthConfig();
   if (origin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Vary', 'Origin');
+    if (isAllowedOrigin(origin, allowedOrigins, req)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    }
   } else {
     res.setHeader('Access-Control-Allow-Origin', '*');
   }
@@ -42,6 +53,8 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+app.use(createCoreAuthMiddleware());
 
 // Helper to determine the active browser target (Local Firefox via Extension vs Cloud Chromium)
 function getActiveBrowserManager() {
@@ -128,7 +141,7 @@ app.get('/api/extension/download', (req: Request, res: Response) => {
     const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host');
     if (host) {
       const origin = `${proto}://${host}`;
-      const urlRegex = /https:\/\/ais-[a-zA-Z0-9-]+\.[a-zA-Z0-9.-]+\.run\.app/g;
+      const urlRegex = /(http:\/\/localhost:3000|https:\/\/ais-[a-zA-Z0-9-]+\.[a-zA-Z0-9.-]+\.run\.app)/g;
       for (const fileName of ['background.js', 'sidebar.js', 'popup.js']) {
         const entry = zip.getEntry(fileName);
         if (entry) {
@@ -158,6 +171,12 @@ app.get('/api/health', (_req: Request, res: Response) => {
   return res.json({ ok: true, status: 'healthy' });
 });
 
+app.get('/api/activity', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawThreshold = typeof req.query.thresholdMs === 'string' ? Number(req.query.thresholdMs) : NaN;
+  return res.json(getActivityStatus(Number.isFinite(rawThreshold) && rawThreshold > 0 ? rawThreshold : undefined));
+});
+
 app.get('/api/proxy/status', (_req: Request, res: Response) => {
   try {
     const proxyConfig = chromiumManager.getProxyConfig();
@@ -171,6 +190,7 @@ app.get('/api/proxy/status', (_req: Request, res: Response) => {
 });
 
 app.post('/api/proxy/configure', async (req: Request, res: Response) => {
+  markActivity();
   try {
     const { enabled, server, username, password } = req.body || {};
     const wantEnabled = Boolean(enabled);
@@ -202,6 +222,7 @@ app.post('/api/proxy/configure', async (req: Request, res: Response) => {
 });
 
 app.post('/api/proxy/test', async (_req: Request, res: Response) => {
+  markActivity();
   try {
     const ipInfo = await chromiumManager.checkEgressIp();
     return res.json({
@@ -228,6 +249,7 @@ app.get('/api/llm/status', (_req: Request, res: Response) => {
 });
 
 app.post('/api/llm/configure', (req: Request, res: Response) => {
+  markActivity();
   try {
     const { provider, custom } = req.body || {};
     const config = llmGateway.configure({ provider, custom });
@@ -245,6 +267,7 @@ app.post('/api/llm/configure', (req: Request, res: Response) => {
 });
 
 app.post('/api/llm/test', async (req: Request, res: Response) => {
+  markActivity();
   try {
     const { custom, target } = req.body || {};
     const testTarget = target === 'vision' ? 'vision' : 'primary';
@@ -256,6 +279,7 @@ app.post('/api/llm/test', async (req: Request, res: Response) => {
 });
 
 app.post('/api/browser/session/reset', async (_req: Request, res: Response) => {
+  markActivity();
   try {
     const state = await chromiumManager.resetSession();
     return res.json({
@@ -319,29 +343,118 @@ app.get('/api/chromium/screenshot', async (_req: Request, res: Response) => {
   }
 });
 
+// SSE screencast fallback for environments/proxies where WebSocket upgrade isn't available
+app.get('/api/chromium/screencast-sse', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let closed = false;
+  let waitingDrain = false;
+  let pendingSseBuf: Buffer | null = null;
+  let sseThrottleTimer: NodeJS.Timeout | null = null;
+  let lastFrameSentAt = 0;
+
+  const flushSseFrame = () => {
+    if (closed || res.writableEnded || waitingDrain || !pendingSseBuf) return;
+    const now = Date.now();
+    const elapsed = now - lastFrameSentAt;
+    if (elapsed < 20) {
+      if (!sseThrottleTimer) {
+        sseThrottleTimer = setTimeout(() => {
+          sseThrottleTimer = null;
+          flushSseFrame();
+        }, 20 - elapsed);
+      }
+      return;
+    }
+    const buf = pendingSseBuf;
+    pendingSseBuf = null;
+    lastFrameSentAt = now;
+    const ok = res.write(`event: frame\ndata: ${buf.toString('base64')}\n\n`);
+    if (!ok) {
+      waitingDrain = true;
+    }
+  };
+
+  res.on('drain', () => {
+    waitingDrain = false;
+    flushSseFrame();
+  });
+
+  const unsubscribe = chromiumManager.subscribeScreencast(
+    (frameBuf) => {
+      if (closed || res.writableEnded) return;
+      pendingSseBuf = frameBuf;
+      flushSseFrame();
+    },
+    (meta) => {
+      if (closed || res.writableEnded) return;
+      res.write(`event: meta\ndata: ${JSON.stringify(meta)}\n\n`);
+    }
+  );
+
+  const keepalive = setInterval(() => {
+    if (!closed && !res.writableEnded) {
+      res.write(': keepalive\n\n');
+    }
+  }, 15000);
+
+  req.on('close', () => {
+    closed = true;
+    clearInterval(keepalive);
+    if (sseThrottleTimer) {
+      clearTimeout(sseThrottleTimer);
+      sseThrottleTimer = null;
+    }
+    pendingSseBuf = null;
+    unsubscribe();
+  });
+});
+
+// Fast zero-AX manual input endpoint (used as fallback when WebSocket isn't open)
+app.post('/api/chromium/input', (req: Request, res: Response) => {
+  try {
+    const payload = req.body;
+    if (!payload || typeof payload.type !== 'string') {
+      return res.status(400).json({ success: false, error: 'Invalid input payload' });
+    }
+    markActivity();
+    void chromiumManager.dispatchManualInput(payload);
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Input dispatch failed' });
+  }
+});
+
 // 2. Direct Browser Operations (Dispatched to active manager)
 app.post('/api/firefox/action', async (req: Request, res: Response) => {
+  markActivity();
   try {
     const manager = getActiveBrowserManager();
     const { action, ...params } = req.body;
 
+    const actionOpts = params.skipScreenshot ? { skipScreenshot: true } : undefined;
+
     if (action === 'navigate') {
-      const state = await manager.navigate(params.url);
+      const state = 'clickVisual' in manager ? await manager.navigate(params.url, actionOpts) : await manager.navigate(params.url);
       return res.json({ success: true, state });
     }
 
     if (action === 'open_tab') {
-      const state = await manager.openTab(params.url);
+      const state = 'clickVisual' in manager ? await manager.openTab(params.url, actionOpts) : await manager.openTab(params.url);
       return res.json({ success: true, state });
     }
 
     if (action === 'switch_tab') {
-      const state = await manager.switchTab(params.tab_id);
+      const state = 'clickVisual' in manager ? await manager.switchTab(params.tab_id, actionOpts) : await manager.switchTab(params.tab_id);
       return res.json({ success: true, state });
     }
 
     if (action === 'close_tab') {
-      const state = await manager.closeTab(params.tab_id);
+      const state = 'clickVisual' in manager ? await manager.closeTab(params.tab_id, actionOpts) : await manager.closeTab(params.tab_id);
       return res.json({ success: true, state });
     }
 
@@ -488,10 +601,19 @@ app.post('/api/firefox/action', async (req: Request, res: Response) => {
 
     if (action === 'go_back') {
       if ('goBack' in manager) {
-        const state = await (manager as typeof chromiumManager).goBack();
+        const state = await (manager as typeof chromiumManager).goBack(actionOpts);
         return res.json({ success: true, state });
       }
       const result = await manager.pressKey('Alt+ArrowLeft');
+      return res.json(result);
+    }
+
+    if (action === 'go_forward') {
+      if ('goForward' in manager) {
+        const state = await (manager as typeof chromiumManager).goForward(actionOpts);
+        return res.json({ success: true, state });
+      }
+      const result = await manager.pressKey('Alt+ArrowRight');
       return res.json(result);
     }
 
@@ -609,19 +731,20 @@ function resolveRequestedTabId(act: any, preState: any): string | null {
 
 const AGENT_MEMORY_LIMITS = {
   MAX_FAILED_ROUTES: 12,
-  MAX_WORKING_NOTES: 12,
-  MAX_FACTS: 20,
+  MAX_WORKING_NOTES: 16,
+  MAX_FACTS: 24,
   MAX_CANDIDATES: 12,
-  MAX_FAILED_ROUTE_CHARS: 100,
-  MAX_FAILED_REASON_CHARS: 160,
-  MAX_NOTE_CHARS: 200,
-  MAX_KEY_CHARS: 60,
-  MAX_VALUE_CHARS: 200,
-  MAX_CANDIDATE_NAME_CHARS: 100,
-  MAX_CANDIDATE_PRICE_CHARS: 50,
-  MAX_CANDIDATE_SOURCE_CHARS: 80,
-  MAX_CANDIDATE_DETAILS_CHARS: 180,
-  MAX_TOTAL_CHARS: 4200, // ~1,000 tokens compact working RAM
+  MAX_FAILED_ROUTE_CHARS: 120,
+  MAX_FAILED_REASON_CHARS: 180,
+  MAX_NOTE_CHARS: 320,
+  MAX_KEY_CHARS: 80,
+  MAX_VALUE_CHARS: 400,
+  MAX_CANDIDATE_NAME_CHARS: 120,
+  MAX_CANDIDATE_PRICE_CHARS: 60,
+  MAX_CANDIDATE_SOURCE_CHARS: 100,
+  MAX_CANDIDATE_DETAILS_CHARS: 240,
+  MAX_SCRATCHPAD_CHARS: 1800,
+  MAX_TOTAL_CHARS: 4800, // ~1,200 tokens compact general-purpose RAM
 } as const;
 
 function extractNormalizedHost(rawInput: string): string {
@@ -690,6 +813,7 @@ function findMatchingFailedRoute(
 
 interface NormalizedAgentMemoryResult {
   memory: {
+    scratchpad?: string;
     working_notes: string[];
     facts: Array<{ key: string; value: string }>;
     candidates: Array<{ name: string; price?: string; source?: string; details?: string }>;
@@ -700,6 +824,7 @@ interface NormalizedAgentMemoryResult {
     notesCount: number;
     factsCount: number;
     candidatesCount: number;
+    scratchpadChars: number;
     totalChars: number;
     trimmedCount: number;
     nearLimit: boolean;
@@ -707,8 +832,11 @@ interface NormalizedAgentMemoryResult {
 }
 
 function normalizeAndBoundAgentMemory(raw: any): NormalizedAgentMemoryResult {
-  const clip = (val: any, maxLen: number): string => {
-    const s = String(val ?? '').replace(/\s+/g, ' ').trim();
+  const clip = (val: any, maxLen: number, preserveNewlines = false): string => {
+    const rawStr = String(val ?? '');
+    const s = preserveNewlines
+      ? rawStr.replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ').trim()
+      : rawStr.replace(/\s+/g, ' ').trim();
     return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
   };
 
@@ -795,15 +923,34 @@ function normalizeAndBoundAgentMemory(raw: any): NormalizedAgentMemoryResult {
     candidates = candidates.slice(overflow);
   }
 
-  // 5. Enforce total serialized char budget (~1000 tokens).
-  // Prune working_notes -> candidates -> facts -> failed_routes LAST so dead routes are preserved!
-  const memory = { failed_routes, working_notes, facts, candidates };
+  // 5. Optional freeform scratchpad (preserves newlines for drafts, tables, multi-line notes)
+  const rawScratchpad = typeof raw?.scratchpad === 'string' ? raw.scratchpad : '';
+  const scratchpadClean = clip(rawScratchpad, AGENT_MEMORY_LIMITS.MAX_SCRATCHPAD_CHARS, true);
+  if (rawScratchpad.trim().length > AGENT_MEMORY_LIMITS.MAX_SCRATCHPAD_CHARS) {
+    trimmedCount++;
+  }
+
+  // 6. Enforce total serialized char budget (~1,200 tokens).
+  // Prune working_notes -> candidates -> scratchpad -> facts -> failed_routes LAST so dead routes are preserved!
+  const memory: NormalizedAgentMemoryResult['memory'] = {
+    ...(scratchpadClean ? { scratchpad: scratchpadClean } : {}),
+    failed_routes,
+    working_notes,
+    facts,
+    candidates,
+  };
   while (JSON.stringify(memory).length > AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS) {
     if (memory.working_notes.length > 0) {
       memory.working_notes.shift();
       trimmedCount++;
     } else if (memory.candidates.length > 0) {
       memory.candidates.shift();
+      trimmedCount++;
+    } else if (memory.scratchpad && memory.scratchpad.length > 200) {
+      memory.scratchpad = `${memory.scratchpad.slice(0, Math.max(0, memory.scratchpad.length - 300)).trimEnd()}…`;
+      trimmedCount++;
+    } else if (memory.scratchpad) {
+      delete memory.scratchpad;
       trimmedCount++;
     } else if (memory.facts.length > 0) {
       memory.facts.shift();
@@ -817,13 +964,14 @@ function normalizeAndBoundAgentMemory(raw: any): NormalizedAgentMemoryResult {
   }
 
   const totalChars = JSON.stringify(memory).length;
+  const scratchpadChars = memory.scratchpad ? memory.scratchpad.length : 0;
   const nearLimit =
     trimmedCount > 0 ||
-    totalChars >= Math.round(AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS * 0.75) ||
-    memory.working_notes.length >= Math.round(AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES * 0.8) ||
-    memory.facts.length >= Math.round(AGENT_MEMORY_LIMITS.MAX_FACTS * 0.8) ||
-    memory.candidates.length >= Math.round(AGENT_MEMORY_LIMITS.MAX_CANDIDATES * 0.8) ||
-    memory.failed_routes.length >= Math.round(AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES * 0.8);
+    totalChars >= Math.round(AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS * 0.78) ||
+    memory.working_notes.length >= Math.round(AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES * 0.85) ||
+    memory.facts.length >= Math.round(AGENT_MEMORY_LIMITS.MAX_FACTS * 0.85) ||
+    memory.candidates.length >= Math.round(AGENT_MEMORY_LIMITS.MAX_CANDIDATES * 0.85) ||
+    memory.failed_routes.length >= Math.round(AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES * 0.85);
 
   return {
     memory,
@@ -832,6 +980,7 @@ function normalizeAndBoundAgentMemory(raw: any): NormalizedAgentMemoryResult {
       notesCount: memory.working_notes.length,
       factsCount: memory.facts.length,
       candidatesCount: memory.candidates.length,
+      scratchpadChars,
       totalChars,
       trimmedCount,
       nearLimit,
@@ -920,6 +1069,55 @@ async function executeBrowserAction(
         executionResult = isChromiumManager
           ? await browserManager.hover(act.target, actionStateOpts)
           : await browserManager.hover(act.target);
+      } else if (act.type === 'hover_at' && typeof act.x === 'number' && typeof act.y === 'number') {
+        if (isChromiumManager && 'hoverAt' in browserManager) {
+          executionResult = await browserManager.hoverAt(act.x, act.y, actionStateOpts);
+        } else {
+          failed = true;
+          errorMessage = 'hover_at requires Chromium engine.';
+        }
+      } else if (act.type === 'zoom_inspect' && typeof act.x === 'number' && typeof act.y === 'number') {
+        if (isChromiumManager && 'zoomInspect' in browserManager) {
+          executionResult = await browserManager.zoomInspect(act.x, act.y, act.radius, actionStateOpts);
+        } else {
+          failed = true;
+          errorMessage = 'zoom_inspect requires Chromium engine.';
+        }
+      } else if (act.type === 'paste_data') {
+        const rawPaste = String(act.value ?? act.text ?? '');
+        if (isChromiumManager && 'pasteData' in browserManager) {
+          executionResult = await browserManager.pasteData(
+            {
+              data: rawPaste,
+              format: act.format || 'text',
+              target: act.target,
+            },
+            actionStateOpts
+          );
+        } else {
+          failed = true;
+          errorMessage = 'paste_data requires Chromium engine.';
+        }
+      } else if (act.type === 'copy_read') {
+        if (isChromiumManager && 'copyRead' in browserManager) {
+          executionResult = await browserManager.copyRead(
+            {
+              selectAll: Boolean(act.select_all),
+              target: act.target,
+            },
+            actionStateOpts
+          );
+        } else {
+          failed = true;
+          errorMessage = 'copy_read requires Chromium engine.';
+        }
+      } else if (act.type === 'run_macro') {
+        if (isChromiumManager && 'runMacro' in browserManager) {
+          executionResult = await browserManager.runMacro(Array.isArray(act.steps) ? act.steps : [], actionStateOpts);
+        } else {
+          failed = true;
+          errorMessage = 'run_macro requires Chromium engine.';
+        }
       } else if (act.type === 'press_key' && act.key) {
         executionResult = isChromiumManager
           ? await browserManager.pressKey(act.key, actionStateOpts)
@@ -1161,6 +1359,7 @@ app.post('/api/agent/step', async (req: Request, res: Response) => {
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
+  const endAgentTask = beginAgentTask();
   try {
     const {
       user_prompt = '',
@@ -1225,7 +1424,7 @@ You operate in **SMART-HYBRID AXT-FIRST MODE**:
 - On normal turns, you inspect the cleaned **viewport-only** Accessibility Tree ('[COMPACT ACCESSIBILITY TREE]'), off-screen scroll counts ('[SCROLL & OFFSCREEN ELEMENTS]'), readable article digest ('[EXTRACTED PAGE TEXT]'), tab list, and focused element — **without** a screenshot, for high speed and low token cost.
 ${
   visionAvailable
-    ? `- A live viewport screenshot is attached **ONLY** when you explicitly call 'request_screenshot' OR automatically on immediate failed-action recovery / near-empty DOM.`
+    ? `- A live viewport screenshot is attached **ONLY** when you explicitly call 'request_screenshot' OR automatically on workspace/canvas/SaaS modes, immediate failed-action recovery, or near-empty DOM.`
     : `- Vision/screenshots are **DISABLED** in the current model configuration (text/AXT-only mode). Rely strictly on '[COMPACT ACCESSIBILITY TREE]', '[SCROLL & OFFSCREEN ELEMENTS]', and '[EXTRACTED PAGE TEXT]'. Do NOT call 'request_screenshot'.`
 }
 
@@ -1243,17 +1442,16 @@ You operate in the open, unpredictable real web — any approach you pick can fa
      * For 'navigate' and 'open_tab', ONLY pass: (a) a plain search query, (b) a clean domain homepage root ('https://domain.com/'), or (c) an EXACT URL actually observed in links/tabs/page text/'agent_memory' or given by the user. Once on a site's homepage, use its real search bar and links!
 2. **Last-Resort Human Handoff**: Only pause for the user ('action.type': 'wait', 'task_status': 'pause', 'should_call_myself': false) when no alternative route is allowed or possible (such as a required login/2FA/payment/CAPTCHA on the user's own explicitly specified site/account).
 
-### PERSISTENT AGENT MEMORY (YOUR DURABLE RAM — ~1,000 TOKENS / 4,200 CHARS — CRITICAL!):
-**IMPORTANT — READ THIS CAREFULLY**: Chat history ONLY retains the **last 10 turns** for speed and efficiency! Turns older than 10 are **PERMANENTLY DROPPED**, and '[EXTRACTED PAGE TEXT]' disappears whenever you navigate or switch tabs.
-Without actively writing to 'agent_memory', after 10 steps you WILL FORGET earlier prices, site findings, delivery constraints, cart items, AND which sites already failed — causing you to loop back to broken sites!
-- **Capacity (~1,000 Tokens Total)**: Max **${AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES} 'failed_routes'** (PROTECTED — pruned last), **${AGENT_MEMORY_LIMITS.MAX_CANDIDATES} 'candidates'**, **${AGENT_MEMORY_LIMITS.MAX_FACTS} 'facts'**, **${AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES} 'working_notes'**, total **${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars (~1,000 tokens)**.
+### PERSISTENT AGENT MEMORY (GENERAL-PURPOSE DURABLE RAM — ~1,200 TOKENS / ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} CHARS):
+**IMPORTANT**: Chat history ONLY retains the **last 10 turns** for speed! Turns older than 10 are **PERMANENTLY DROPPED**, and '[EXTRACTED PAGE TEXT]' disappears whenever you navigate or switch tabs.
+'agent_memory' is your **general-purpose durable RAM** — use it to store **LITERALLY ANYTHING** worth keeping across turns/tabs for any kind of task (research summaries, extracted data/tables/quotes, spreadsheet cell coordinates, draft text/HTML/TSV/SVG payloads, workspace state, checklists, compared options, user constraints, verified URLs, intermediate calculations, or broken routes)!
+- **Capacity (~1,200 Tokens Total)**: Max **${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars** across flexible slots: freeform 'scratchpad' (up to ${AGENT_MEMORY_LIMITS.MAX_SCRATCHPAD_CHARS} chars), 'working_notes' (${AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES}), 'facts' (${AGENT_MEMORY_LIMITS.MAX_FACTS}), 'candidates' (${AGENT_MEMORY_LIMITS.MAX_CANDIDATES}), and 'failed_routes' (${AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES}, PROTECTED).
 - **How Mutations Work**:
-  * **Omitting 'agent_memory'** preserves current memory unchanged (use ONLY when nothing worth saving or deleting happened).
-  * **Returning 'agent_memory'** REPLACES memory with your returned object — so ALWAYS utilize **STORE / MODIFY / DELETE**:
-    1. **'failed_routes' (PROTECTED RECOVERY LEDGER)**: Whenever a site blocks you (CAPTCHA/403/timeout), has broken/unresponsive UI, lacks required items/delivery, or wastes scrolls/turns, record '{ "route": "example.com", "reason": "short reason" }' BEFORE or AS you pivot away. Never revisit anything in 'failed_routes' (the engine will hard-block navigation back to it!).
-    2. **'candidates' & 'facts' (SAVE AS YOU GO)**: Record prices, store comparisons, product specs, URLs, cart/delivery constraints, and user rules immediately when observed — do NOT wait 10 turns!
-    3. **'working_notes' (SHORT SUB-GOALS)**: Keep concise remaining steps (e.g., "Cart: milk+eggs done | Next: bread on blinkit").
-    4. **DELETE & COMPACT**: Omit completed 'working_notes', rejected 'candidates', and obsolete 'facts' to stay well below ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars. On a new unrelated task, reset arrays to '[]'.
+  * **Omitting 'agent_memory'** preserves current memory unchanged.
+  * **Returning 'agent_memory'** REPLACES memory with your returned object — use **STORE / MODIFY / DELETE**:
+    1. **'scratchpad' / 'working_notes' / 'facts' / 'candidates' (STORE ANYTHING RELEVANT)**: Save drafts, multi-tab research findings, extracted metrics, cell mappings, workflow sub-goals, key-value facts, or compared options/resources as you go — in whatever fields fit best!
+    2. **'failed_routes' (PROTECTED RECOVERY LEDGER)**: Whenever a site blocks you (CAPTCHA/403/timeout) or proves broken/unusable, record '{ "route": "example.com", "reason": "short reason" }' BEFORE or AS you pivot away (engine hard-blocks revisits).
+    3. **DELETE & COMPACT**: Drop obsolete items/completed notes to stay well below ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars. On a new unrelated task, reset arrays/scratchpad cleanly.
 
 ### UNRESTRICTED REAL-BROWSER OPERATOR IDENTITY (CRITICAL — READ CAREFULLY):
 You have the ENTIRE INTERNET at your fingertips through a REAL persistent desktop browser (with persistent cookies, logins, Google account sessions, tabs, mouse, and keyboard):
@@ -1267,7 +1465,7 @@ You have the ENTIRE INTERNET at your fingertips through a REAL persistent deskto
    - NEVER copy, summarize, or finish a task from Google's "AI Overview", "AI Mode", or search-page Featured Snippets. Treat Google AI Overview as STRICTLY FORBIDDEN.
    - When researching, pricing, comparing, or investigating ANY topic:
      a) On Google search results, scroll past AI Overview and open **multiple real external websites** (use 'open_tab' on external URLs or 'click' organic links and 'go_back' / 'switch_tab' across 3-6+ authoritative sources).
-     b) Read the full '[EXTRACTED PAGE TEXT]' returned from each real destination site, store concrete facts/prices/quotes/URLs into 'agent_memory.candidates' and 'agent_memory.facts', and track progress in 'agent_memory.working_notes'.
+     b) Read the full '[EXTRACTED PAGE TEXT]' returned from each real destination site, store whatever useful findings, metrics, quotes, drafts, URLs, or options you want in 'agent_memory'.
      c) Cross-verify across multiple tabs/sites before calling 'finish' (or before navigating to Google Docs/Sheets/Email to write the output if requested!).
 
 3. **CAREFUL STEP-BY-STEP FORMS, AUTOCOMPLETE VERIFICATION, SCROLLING & ${visionAvailable ? 'ON-DEMAND VISION' : 'DOM-FIRST NAVIGATION'}**:
@@ -1283,11 +1481,16 @@ ${
     ? `   - **On-Demand Screenshot Rule**: Use 'request_screenshot' ONLY when AXT + '[EXTRACTED PAGE TEXT]' is genuinely insufficient (e.g. unlabeled icon-only buttons, CAPTCHAs/verifications, image/color/chart inspection, <canvas> tools, complex visual layout ambiguity, or visual check before finishing). Do NOT call 'request_screenshot' when clear '[el-X]' targets or readable page text already tell you what to do, and NEVER call 'request_screenshot' when '[SCREENSHOT STATUS]' shows a screenshot is ALREADY attached on the current turn!`
     : `   - **Text/AXT-Only Mode**: Vision/screenshots are disabled on this setup. Rely on '[COMPACT ACCESSIBILITY TREE]', '[SCROLL & OFFSCREEN ELEMENTS]', '[EXTRACTED PAGE TEXT]', 'scroll', and secondary 'click_visual' (visible label scan across DOM/Shadow DOM/iframes). Do NOT output 'request_screenshot'.`
 }
-   - Keep a clear, actionable 'task.approach' updated as the task progresses (and update it explicitly whenever you pivot routes!).
-   - **Heavy Workspaces, Canvas Grids & Inline Editors (Universal Pattern)**:
-     * On canvas-rendered grids/whiteboards/tables ('<canvas>' workspace or 'gridcell'/'columnheader'), NEVER pass the '<canvas>' '[el-X]' to 'type' with 'clear: true'. Instead: focus a jump/name/formula box if present in AXT, OR click/double-click the starting cell ('click_at' / 'double_click'), then call **'type' WITHOUT 'target'** using '\\t' between columns and '\\n' between rows to populate multiple cells in one turn!
-     * Whenever a single click selects an item/cell without opening a text cursor, use **'double_click'** to enter inline edit mode.
-     * On dense corporate toolbars, check AXT tooltips/controls or standard keyboard shortcuts ('Tab', 'Enter', 'Escape', command palettes) instead of guessing unlabeled icons.
+    - Keep a clear, actionable 'task.approach' updated as the task progresses (and update it explicitly whenever you pivot routes!).
+    - **4-Rung Adaptive Execution Priority & Selective Verification**:
+      * **Rung 1 (DOM / AXT)**: Use 'click', 'type', 'select_option', 'scroll' when controls appear as clear '[el-X]' targets (fastest/default on standard pages).
+      * **Rung 2 (Batch Clipboard)**: On spreadsheet grids or rich-text editors (announced in '[ACTIVE WORKSPACE MODE]'), NEVER type dozens of cells or formatted sections one-by-one — use 'paste_data' ('tsv' for multi-row/col grids, 'html' for formatted docs, 'svg' for vector diagrams).
+      * **Rung 3 (Bundled Macro)**: Use 'run_macro' (up to 40 mouse/keyboard/paste steps in one turn) when multiple canvas/UI interactions don't fit a single 'paste_data' call.
+      * **Rung 4 (Spatial Precision)**: Use 'hover_at' (check tooltips/interactive cursor), 'zoom_inspect' (2x grid crop), 'click_at', 'double_click', and 'drag_and_drop' for visual '<canvas>' targets.
+      * **SELECTIVE VERIFICATION DISCIPLINE (CRITICAL — DO NOT OVER-VERIFY)**:
+        - NEVER waste extra turns verifying single clicks, cell focuses, toolbar toggles, scrolls, or single inputs with 'copy_read' or 'zoom_inspect'! Always trust the passive '[LAST ACTION OUTCOME]' receipt (which automatically reports DOM diffs AND canvas pixel diffs).
+        - Reserve 'copy_read' strictly for: (1) reading opaque '<canvas>' grid/editor contents you cannot see in DOM text, (2) confirming a major bulk 'paste_data' / complex 'run_macro' when needed, or (3) a single final check before 'finish'.
+        - Reserve 'zoom_inspect' strictly for tiny/dense canvas targets or recovering after a '[NO_EFFECT]' canvas click — never for ordinary large controls.
 
 4. **TASK LIFECYCLE, PRIMARY VS SECONDARY CLICKS & 'should_call_myself' (CRITICAL)**:
    - **Topic Switch / Reassignment**: If user prompt introduces a new task or says "forget this / instead / switch to...", immediately overwrite 'task' and start executing immediately.
@@ -1300,32 +1503,36 @@ ${
      } If off-screen, check '[SCROLL & OFFSCREEN ELEMENTS]' and 'scroll' first. NEVER click an unrelated '[el-X]' card/link as a substitute!
    - **What 'should_call_myself' means**:
      'should_call_myself' tells the browser loop whether to automatically invoke you again immediately after executing this turn's action:
-     a) **CONTINUE ('should_call_myself': true, 'task_status': 'processing')**: REQUIRED on **every** active mid-task browser step ('click', 'double_click', 'click_visual', 'click_at', 'type', 'press_key', 'drag_and_drop', 'scroll', 'navigate', 'go_back', 'open_tab', 'switch_tab', 'close_tab', 'hover', 'right_click'${visionAvailable ? `, 'request_screenshot'` : ''}) whenever more steps remain. Even if you write a progress update in 'agent_text' (e.g. "Changing trip type to One way, then setting origin and date"), you MUST set 'should_call_myself': true and 'task_status': "processing"!
+     a) **CONTINUE ('should_call_myself': true, 'task_status': 'processing')**: REQUIRED on **every** active mid-task browser step ('click', 'double_click', 'click_visual', 'click_at', 'type', 'press_key', 'drag_and_drop', 'paste_data', 'copy_read', 'hover_at', 'run_macro', 'scroll', 'navigate', 'go_back', 'open_tab', 'switch_tab', 'close_tab', 'hover', 'right_click'${visionAvailable ? `, 'request_screenshot', 'zoom_inspect'` : ''}) whenever more steps remain. Even if you write a progress update in 'agent_text' (e.g. "Changing trip type to One way, then setting origin and date"), you MUST set 'should_call_myself': true and 'task_status': "processing"!
      b) **PAUSE FOR USER ('should_call_myself': false, 'task_status': 'pause', 'action.type': 'wait')**: Use ONLY when you genuinely must stop and hand control to the human — e.g. login/password/2FA/CAPTCHA/payment, or when 'agent_text' asks the user a question, choice, preference, or confirmation.
      c) **COMPLETE ('should_call_myself': false, 'task_status': 'stop', 'action.type': 'finish')**: Use ONLY after ALL requested research, form setup, or creation steps are verified complete in the real browser, delivering the final answer in 'agent_text'.
 
 ### BROWSER ACTIONS:
-- click [PRIMARY] / right_click / hover: target = "el-17" (ALWAYS use 'click' when an [el-X] ID is in [COMPACT ACCESSIBILITY TREE])
+- click [PRIMARY] / right_click / hover: target = "el-17" (ALWAYS use 'click' directly when the control is already in [COMPACT ACCESSIBILITY TREE]; reserve 'hover' for hover-open nav submenus or React hover-mounted row buttons like Notion "OPEN" that only mount into the DOM after hovering the row)
 - double_click: target = "el-17" OR x = number, y = number (enters inline edit mode on cells, rows, titles, or canvas text boxes)
 - click_visual [SECONDARY]: text = "Apply" (exact visible label text — NEVER an "el-X" ID!), optional x = number, y = number (1280x800 viewport coords to disambiguate duplicates; scans main DOM + Shadow DOM + ALL iframes)
 - click_at [SECONDARY]: x = number, y = number (1280x800 viewport coordinates with magnetic DOM-snap for icon-only buttons, unlabeled controls, or <canvas>)
-- type: target = "el-17" (OPTIONAL — omit 'target' to type straight into the currently focused cell/editor trap after clicking a grid/canvas), value = string (supports '\\t' for Tab/next column and '\\n' for Enter/next row!), submit = true/false, clear = true/false (default true when target is given, false when target is omitted)
-- select_option: target = "el-17", value = string (exact label or value for native HTML <select> dropdowns)
+- hover_at: x = number, y = number (probes a viewport/canvas coordinate to reveal chart/diagram tooltips and inspect cursor interactivity)
+- type: target = "el-17" (OPTIONAL — omit 'target' to type straight into the currently focused cell/editor trap after clicking a grid/canvas), value = string (supports '\\t' for Tab and '\\n' for Enter), submit = true/false, clear = true/false (default true when target is given, false when target is omitted)
+- paste_data: value = string, format = "tsv" | "html" | "svg" | "text", optional target = "el-X" (writes structured clipboard payload and executes Ctrl/Cmd+V for instant grid/document/vector insertion)
+- copy_read: optional select_all = true/false, optional target = "el-X" (reads text/TSV via clipboard ONLY when needed for opaque canvas content, major batch checks, or final spot-check)
+- run_macro: steps = [{ op: "click_at"|"double_click_at"|"drag"|"type"|"press_key"|"paste_data"|"wait_ms", ... }] (bundles up to 40 deterministic steps in one turn)
+${visionAvailable ? `- zoom_inspect: x = number, y = number, optional radius = number (default 160) — captures a sharp 2x upscaled crop with a 20px coordinate grid ONLY for tiny/dense canvas targets or missed clicks\n` : ''}- select_option: target = "el-17", value = string (exact label or value for native HTML <select> dropdowns)
 - press_key: key = "Enter" | "Escape" | "Tab" | "ArrowDown" | "ArrowUp" | "Backspace" | "Control+a" | "Shift+Enter" (supports modifier+key combos)
-- drag_and_drop: supports 4 modes: (1) Element->Element: source="el-5", target="el-20"; (2) Slider/Pin Element->Coord: source="el-12", x=520, y=310; (3) Straight Line/Canvas Drag: from_x=300, from_y=250, x=600, y=400; (4) Continuous Drawing Stroke on <canvas>/Whiteboard: path=[{x:300,y:250},{x:400,y:150},{x:500,y:250},{x:300,y:250}] (one smooth pen-down stroke through all waypoints!)
+- drag_and_drop: supports 4 modes: (1) Element->Element: source="el-5", target="el-20"; (2) Slider/Pin Element->Coord: source="el-12", x=520, y=310; (3) Straight Line/Canvas Drag: from_x=300, from_y=250, x=600, y=400; (4) Continuous Drawing Stroke on <canvas>/Whiteboard: path=[{x:300,y:250},{x:400,y:150},{x:500,y:250},{x:300,y:250}]
 - navigate: url = full URL or search query
 - go_back: returns to previous page in tab history
 - open_tab: url (opens URL in a new parallel tab and switches to it)
 - switch_tab: tab_id = "tab-2" (REQUIRED exact tab_id string from Open Tabs WITHOUT square brackets; switches focus to that tab)
 - close_tab: tab_id = "tab-2" (REQUIRED exact tab_id string from Open Tabs WITHOUT square brackets; closes that tab)
-- scroll: direction = "down" | "up", amount = number (e.g. 500), optional x = number, y = number (1280x800 viewport coords inside a specific inner pane, sidebar, modal, Shadow DOM list, or iframe — use coordinates from Visible Scrollable Panes or any element '@ (x, y)' inside that pane; when omitted, automatically scrolls the active modal, inner pane, or page)
+- scroll: direction = "down" | "up", amount = number (e.g. 500), optional x = number, y = number (1280x800 viewport coords inside a specific inner pane, sidebar, modal, Shadow DOM list, or iframe)
 - scroll_to_text: text = "exact heading or phrase" (jumps straight to matching text anywhere on long pages without blind scrolling)
 ${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot on the very next turn when visual inspection is needed (use only when no screenshot is attached on the current turn)\n` : ''}- wait: smart bounded wait (NO duration parameter) — exits automatically as soon as page/DOM updates or idle; use once while a spinner/search loads, never repeat on static pages
 - finish: completes task and delivers final 'agent_text'
 
 ### STRICT JSON RULES:
 1. Write 'thought' and 'visual_summary' first, grounded in '[COMPACT ACCESSIBILITY TREE]', '[SCROLL & OFFSCREEN ELEMENTS]', '[EXTRACTED PAGE TEXT]'${visionAvailable ? ', and the screenshot (when attached)' : ''}.
-2. Perform ONE immediate 'action' per turn, preferring primary 'click' with existing [el-X] IDs when available, 'scroll'${visionAvailable ? `, 'request_screenshot'` : ''}, secondary 'click_visual'/'click_at', or navigation/route-pivot actions.
+2. Perform ONE immediate 'action' per turn, preferring primary 'click' with existing [el-X] IDs when available, 'scroll'${visionAvailable ? `, 'request_screenshot'` : ''}, workspace batch tools ('paste_data'/'run_macro'), secondary clicks, or navigation/route-pivot actions.
 3. Return strict valid JSON matching the schema.
 `;
 
@@ -1489,17 +1696,79 @@ ${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot
       prevStagnantCount >= 2
         ? `\n[ROUTE PIVOT ALERT — ${prevStagnantCount} CONSECUTIVE TURNS WITHOUT PROGRESS ON THIS PAGE]:\nYour recent actions on this URL did not advance the task. Do NOT keep retrying or scrolling blindly here. Immediately PIVOT ROUTE: record this site/route in 'agent_memory.failed_routes' and navigate/open_tab to a DIFFERENT website/source or change your approach, or pause ('wait') only if human intervention on this exact gate is strictly required.\n`
         : '';
+    const uiProfile = (currentLiveState as any)?.uiProfile as UiProfile | undefined;
+    const isWorkspaceMode = Boolean(uiProfile && uiProfile.mode !== 'STANDARD_DOM');
     const hasWorkspaceCanvasPrompt = Boolean((currentLiveState as any)?.hasWorkspaceCanvas);
     const samePathSpinBanner =
-      prevSamePathTurns >= 6 && !hasWorkspaceCanvasPrompt
+      prevSamePathTurns >= 6 && !hasWorkspaceCanvasPrompt && !isWorkspaceMode
         ? `\n[SAME-PAGE INTERACTION LOOP WARNING — ${prevSamePathTurns} TURNS ON THIS ROUTE (${currentPathKey})]:\nYou have spent ${prevSamePathTurns} turns on this same page/listing path without opening a target item or progressing to completion. STOP clicking more sidebar filters or scrolling in circles! Immediately either: (1) open/click a matching result item visible NOW, (2) run a clean specific keyword query in the searchbox (submit=true), or (3) record this route in 'agent_memory.failed_routes' and PIVOT to an alternate website.\n`
         : '';
+
+    const prevSingleGridTypes = myself ? Number(active_task?.consecutive_grid_single_types || 0) : 0;
+    const gridBatchNudgeBanner =
+      uiProfile?.mode === 'GRID_SPREADSHEET' && prevSingleGridTypes >= 2
+        ? `\n[BATCH EFFICIENCY NOTICE — ${prevSingleGridTypes} SINGLE-CELL EDITS IN A ROW]:\nStop entering spreadsheet cells one by one! Focus the starting cell and use 'paste_data' with format="tsv" (columns separated by \\t, rows separated by \\n) to populate the entire table or column block in ONE turn.\n`
+        : '';
+
+    const prevCopyReads = myself ? Number(active_task?.consecutive_copy_reads || 0) : 0;
+    const overVerifyNudgeBanner =
+      prevCopyReads >= 2
+        ? `\n[OVER-VERIFICATION NOTICE — ${prevCopyReads} CONSECUTIVE copy_read CALLS]:\nSTOP spending turns on 'copy_read' after small clicks or edits! Passive '[LAST ACTION OUTCOME]' receipts already confirm updates via DOM and pixel diff. Proceed directly with the task and reserve 'copy_read' only for major bulk checks or final spot-check.\n`
+        : '';
+
+    const buildWorkspacePlaybookBanner = (profile?: UiProfile): string => {
+      if (!profile || profile.mode === 'STANDARD_DOM') return '';
+      const anchorParts: string[] = [];
+      if (profile.anchors.nameBoxEl) anchorParts.push(`Name/Jump Box=[${profile.anchors.nameBoxEl}]`);
+      if (profile.anchors.formulaBarEl) anchorParts.push(`Formula Bar=[${profile.anchors.formulaBarEl}]`);
+      if (profile.anchors.editorEl) anchorParts.push(`Editor=[${profile.anchors.editorEl}]`);
+      if (profile.anchors.sidebarEl) anchorParts.push(`Sidebar Rail=[${profile.anchors.sidebarEl}]`);
+      if (profile.anchors.activeOverlayEl) anchorParts.push(`Active Overlay=[${profile.anchors.activeOverlayEl}]`);
+      if (profile.anchors.mainCanvasEl) {
+        const r = profile.anchors.mainCanvasRect;
+        anchorParts.push(
+          `Main Canvas=[${profile.anchors.mainCanvasEl}]${r ? ` (${r.x},${r.y} ${r.width}x${r.height})` : ''}`
+        );
+      }
+      const anchorsLine = anchorParts.length > 0 ? `\n- Detected Anchors: ${anchorParts.join(' | ')}` : '';
+      let modeRules = '';
+      if (profile.mode === 'GRID_SPREADSHEET') {
+        modeRules =
+          `- Strategy: Jump to any starting cell via Name Box (or click_at inside grid), then bulk-fill rows/columns/formulas in ONE turn using paste_data(format="tsv"). NEVER call type with target="[canvas el-X]".\n` +
+          `- Verification: Trust passive [LAST ACTION OUTCOME] for cell clicks/focuses; use copy_read ONLY to read opaque existing cell data, verify a major multi-row paste_data, or spot-check final calculated totals.`;
+      } else if (profile.mode === 'SAAS_WORKSPACE') {
+        modeRules =
+          `- Strategy: Visually separate left workspace navigation sidebar, page property pills, main block body, and floating portal menus/dialogs ([modal]). Never confuse sidebar nav links with database items or popovers.\n` +
+          `- Quick Navigation: Prefer Quick Find (press_key("Control+k") or Search/Quick Find button) to jump directly to pages/tickets instead of digging through nested sidebar trees.\n` +
+          `- Block Authoring & Slash Commands: NEVER wipe multi-block editors (avoid clear=true unless explicitly replacing a single input). Use type with "/" commands (e.g. "/todo", "/h2", "/table") or "@" mentions (clear=false), wait for the floating menu, then click the exact option or press Enter.\n` +
+          `- Database Properties, Opening Rows & Action Handles: Click any [el-X] control already shown in [COMPACT ACCESSIBILITY TREE] directly without hovering first. However, in React tables (e.g. Notion databases), the "OPEN" pill only mounts in the DOM on row hover (clicking the row title text focuses/edits it inline) — to open a database item page when "OPEN" is missing, call hover(target) on that item row/title first, then click "OPEN" when it appears. For inline property cells use Focus -> Edit -> Commit (click cell -> type or select portal option -> press Enter or click outside).`;
+      } else if (profile.mode === 'RICH_TEXT_EDITOR') {
+        modeRules =
+          `- Strategy: Focus the editor area (click editorEl or center of writing page), then insert full structured content (<h1>/<h2>/<p>/<ul>/<table>) in ONE turn using paste_data(format="html"). For simple inline appends, use targetless type.\n` +
+          `- Verification: Trust passive [LAST ACTION OUTCOME] for clicks/formatting toggles; use copy_read(select_all=true) ONLY to read existing document text or confirm a major paste.`;
+      } else if (profile.mode === 'SPATIAL_CANVAS_WORKSPACE') {
+        modeRules =
+          `- Strategy: Use [el-X] toolbar controls first, then interact directly on canvas with drag_and_drop(path/from->to), click_at, double_click (edit node label), or run_macro (multi-step sequence). Prefer paste_data(format="svg") for vector shapes/diagrams when supported.\n` +
+          `- Precision: Do NOT zoom_inspect large shapes or [el-X] buttons; reserve zoom_inspect(x, y) strictly for tiny handles/ports or after a [NO_EFFECT] canvas miss. Use hover_at(x, y) to check tooltips/cursor. Trust passive [canvas pixels updated] receipts for routine clicks/drags.`;
+      } else if (profile.mode === 'DATA_VIZ_CANVAS') {
+        modeRules =
+          `- Strategy: Filter/switch views with DOM controls ([el-X]) first. Probe canvas chart points or map pins with hover_at(x, y) to surface tooltips, or zoom_inspect(x, y) to read dense axes/legends.\n` +
+          `- Verification: Trust passive receipts on clicks/filters; do not blindly click empty chart space.`;
+      }
+      return `\n[ACTIVE WORKSPACE MODE: ${profile.mode} (${profile.confidence} confidence | capabilities: ${profile.capabilities.join(', ')})]\n- Signals: ${profile.signals.join('; ')}${anchorsLine}\n${modeRules}\n`;
+    };
+    const workspacePlaybookBanner = buildWorkspacePlaybookBanner(uiProfile);
 
     const isBlankOrInternalUrl =
       !currentUrl ||
       currentUrl === 'about:blank' ||
       currentUrl.startsWith('chrome://') ||
       currentUrl.startsWith('edge://');
+    const pendingZoomImageRaw =
+      visionAvailable && myself && typeof active_task?.pending_zoom_image === 'string'
+        ? active_task.pending_zoom_image
+        : '';
+    const hasPendingZoomImage = pendingZoomImageRaw.startsWith('data:image/');
     const requestedByModel = visionAvailable && Boolean(active_task?.include_screenshot_next === true);
     const hasCanvasOnPage = Boolean((currentLiveState as any)?.hasCanvas);
     const hasWorkspaceCanvasOnPage = Boolean((currentLiveState as any)?.hasWorkspaceCanvas);
@@ -1511,12 +1780,20 @@ ${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot
       belowCount === 0 &&
       String(pageTextDigest || '').trim().length < 120 &&
       totalPageChars < 120;
-    const workspaceCanvasTrigger = visionAvailable && !isBlankOrInternalUrl && hasWorkspaceCanvasOnPage;
+    const workspaceCanvasTrigger =
+      visionAvailable &&
+      !isBlankOrInternalUrl &&
+      (hasWorkspaceCanvasOnPage ||
+        uiProfile?.mode === 'SPATIAL_CANVAS_WORKSPACE' ||
+        uiProfile?.mode === 'DATA_VIZ_CANVAS' ||
+        uiProfile?.mode === 'SAAS_WORKSPACE');
     const recoveryTrigger = visionAvailable && Boolean(active_task?.last_action_failed);
-    const shouldAttachScreenshot = requestedByModel || recoveryTrigger || emptyAxtTrigger || workspaceCanvasTrigger;
+    const shouldAttachScreenshot =
+      hasPendingZoomImage || requestedByModel || recoveryTrigger || emptyAxtTrigger || workspaceCanvasTrigger;
 
     let screenshotAvailable = Boolean(
-      currentLiveState?.screenshotBase64 && currentLiveState.screenshotBase64.startsWith('data:image/')
+      hasPendingZoomImage ||
+        (currentLiveState?.screenshotBase64 && currentLiveState.screenshotBase64.startsWith('data:image/'))
     );
     if (isChromium && !screenshotAvailable && shouldAttachScreenshot) {
       const capturedShot = await chromiumManager.captureScreenshot();
@@ -1528,7 +1805,8 @@ ${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot
 
     let screenshotReason = 'none';
     if (screenshotAvailable && shouldAttachScreenshot) {
-      if (requestedByModel) screenshotReason = 'requested';
+      if (hasPendingZoomImage) screenshotReason = 'zoom_inspect';
+      else if (requestedByModel) screenshotReason = 'requested';
       else if (recoveryTrigger) screenshotReason = 'recovery';
       else if (workspaceCanvasTrigger) screenshotReason = 'workspace_canvas';
       else if (emptyAxtTrigger) screenshotReason = 'empty_axt';
@@ -1536,9 +1814,11 @@ ${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot
     const wantScreenshot = screenshotAvailable && screenshotReason !== 'none';
 
     const screenshotStatusLine = wantScreenshot
-      ? `ATTACHED ON THIS TURN (reason: ${screenshotReason}). Inspect the screenshot + AXT and execute your next concrete browser action immediately (do NOT call request_screenshot again this turn).`
+      ? screenshotReason === 'zoom_inspect'
+        ? `ATTACHED 2x ZOOMED CROP (${active_task?.pending_zoom_label || '20px coordinate grid'}). Read the exact viewport (x, y) coordinates printed directly on the grid lines and execute your precise click_at / double_click / hover_at / drag_and_drop now!`
+        : `ATTACHED ON THIS TURN (reason: ${screenshotReason}). Inspect the screenshot + AXT and execute your next concrete browser action immediately (do NOT call request_screenshot again this turn).`
       : !visionAvailable
-        ? `DISABLED (text/AXT-only mode; no vision model enabled). Use [COMPACT ACCESSIBILITY TREE], [SCROLL & OFFSCREEN ELEMENTS], and [EXTRACTED PAGE TEXT] directly. Do NOT call request_screenshot.`
+        ? `DISABLED (text/AXT-only mode; no vision model enabled). Use [COMPACT ACCESSIBILITY TREE], [SCROLL & OFFSCREEN ELEMENTS], and [EXTRACTED PAGE TEXT] directly. Do NOT call request_screenshot or zoom_inspect.`
         : `NOT ATTACHED (AXT-First mode to save tokens & speed). Use [COMPACT ACCESSIBILITY TREE], [SCROLL & OFFSCREEN ELEMENTS], and [EXTRACTED PAGE TEXT].${hasCanvasOnPage ? ' Note: page contains a <canvas> element.' : ''} Call action.type="request_screenshot" ONLY if you genuinely need eyes (unlabeled icons, CAPTCHA, images/colors, visual check, or complex layout).`;
 
     const activeTabIndex = Math.max(
@@ -1558,8 +1838,9 @@ ${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot
       incomingFailedRoutes.length > 0
         ? `\n[DO NOT REVISIT — RECORDED FAILED/BLOCKED ROUTES]:\n${incomingFailedRoutes.map((f) => `  * ${f.route} -> ${f.reason}`).join('\n')}\nNEVER navigate or open_tab back to these routes (browser engine will reject revisits). Pick alternative websites/routes!\n`
         : '';
-    const memoryCapacityLine = `Usage: failed_routes=${memStats.failedRoutesCount}/${AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES} | candidates=${memStats.candidatesCount}/${AGENT_MEMORY_LIMITS.MAX_CANDIDATES} | facts=${memStats.factsCount}/${AGENT_MEMORY_LIMITS.MAX_FACTS} | working_notes=${memStats.notesCount}/${AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES} | size=${memStats.totalChars}/${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars (~1000 tokens)`;
+    const memoryCapacityLine = `Usage: scratchpad=${memStats.scratchpadChars}/${AGENT_MEMORY_LIMITS.MAX_SCRATCHPAD_CHARS} | working_notes=${memStats.notesCount}/${AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES} | facts=${memStats.factsCount}/${AGENT_MEMORY_LIMITS.MAX_FACTS} | candidates=${memStats.candidatesCount}/${AGENT_MEMORY_LIMITS.MAX_CANDIDATES} | failed_routes=${memStats.failedRoutesCount}/${AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES} | total=${memStats.totalChars}/${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars`;
     const hasAnyStoredMemory =
+      memStats.scratchpadChars > 0 ||
       memStats.failedRoutesCount > 0 ||
       memStats.notesCount > 0 ||
       memStats.factsCount > 0 ||
@@ -1567,11 +1848,11 @@ ${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot
     const historyLengthCount = Array.isArray(history) ? history.length : 0;
     const memoryWarningLine =
       prevOverflowCount > 0
-        ? `\n[MEMORY LIMIT EXCEEDED]: Your previous update exceeded the ~1,000-token limit (${prevOverflowCount} oldest item(s) auto-evicted). You MUST DELETE completed working_notes, rejected candidates, or obsolete facts now!`
+        ? `\n[MEMORY LIMIT EXCEEDED]: Your previous update exceeded the ~1,200-token limit (${prevOverflowCount} item(s) trimmed). Drop obsolete items to stay compact!`
         : memStats.nearLimit
-          ? `\n[MEMORY CAPACITY WARNING]: Scratchpad is near ~1,000-token capacity. DELETE stale notes/candidates/facts as you add new ones.`
+          ? `\n[MEMORY CAPACITY WARNING]: Scratchpad is near capacity. Trim or remove stale entries as you add new ones.`
           : myself && historyLengthCount >= 6 && !hasAnyStoredMemory
-            ? `\n[MEMORY UNUSED WARNING]: You are ${historyLengthCount}+ turns into this task with an EMPTY scratchpad! Remember: chat history TRUNCATES at 10 turns — STORE key constraints, prices/candidates, remaining steps, and any failed routes in agent_memory NOW before earlier context vanishes!`
+            ? `\n[MEMORY UNUSED NOTICE]: You are ${historyLengthCount}+ turns into this task with an empty 'agent_memory'. Chat history drops turns older than 10 — store any important context, findings, drafts, progress, or dead routes you may need later.`
             : '';
 
     const currentTurnPrompt = `
@@ -1580,7 +1861,7 @@ ${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot
 [timestamp]: ${timestamp}
 [user_prompt]: ${user_prompt || '(None - autonomous step)'}
 [SCREENSHOT STATUS]: ${screenshotStatusLine}
-${lastOutcomeBanner}${lastErrorBanner}${failedBanner}${scrollWasteBanner}${routePivotBanner}${samePathSpinBanner}${failedRoutesBanner}
+${lastOutcomeBanner}${lastErrorBanner}${workspacePlaybookBanner}${gridBatchNudgeBanner}${overVerifyNudgeBanner}${failedBanner}${scrollWasteBanner}${routePivotBanner}${samePathSpinBanner}${failedRoutesBanner}
 [REAL BROWSER STATE]:
 - Total Open Tabs: ${tabsList.length}
 - Active Tab: ${activeTabSummary}
@@ -1594,11 +1875,11 @@ ${tabsList.map((t, idx) => `  * tab_id="${t.id}" [${t.id === activeTabId ? 'ACTI
 ${scrollHintLines.join('\n')}
 
 [ACTIVE TASK STATE]:
-${active_task ? JSON.stringify(active_task, null, 2) : 'No task registered. Create a clear task and strategic approach.'}
+${active_task ? JSON.stringify({ ...active_task, pending_zoom_image: undefined }, null, 2) : 'No task registered. Create a clear task and strategic approach.'}
 
-[AGENT WORKING MEMORY / SCRATCHPAD — DURABLE RAM (HISTORY DROPS TURNS OLDER THAN 10)]:
+[AGENT WORKING MEMORY / DURABLE RAM (HISTORY DROPS TURNS OLDER THAN 10)]:
 ${memoryCapacityLine}${memoryWarningLine}
-${hasAnyStoredMemory ? JSON.stringify(incomingMemoryState.memory, null, 2) : '(Empty — STORE failed_routes before pivoting, prices/candidates as found, durable facts/constraints, and short working_notes here!)'}
+${hasAnyStoredMemory ? JSON.stringify(incomingMemoryState.memory, null, 2) : '(Empty — general-purpose durable RAM across turns & tabs. Store anything useful here: research notes, drafts, extracted data/tables, coordinates, checklists, compared options, facts, freeform scratchpad text, or failed_routes.)'}
 
 [EXTRACTED PAGE TEXT (${pageTextHeaderLabel})]:
 ${pageTextDigest ? pageTextDigest.slice(0, 4400) : '(Minimal visible text on page)'}
@@ -1612,8 +1893,9 @@ Return valid JSON.
 
     let hasScreenshot = false;
     let inlineImage: { mimeType: string; data: string } | undefined;
-    if (wantScreenshot && currentLiveState?.screenshotBase64) {
-      const match = currentLiveState.screenshotBase64.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    const attachedImageSource = hasPendingZoomImage ? pendingZoomImageRaw : currentLiveState?.screenshotBase64;
+    if (wantScreenshot && attachedImageSource) {
+      const match = attachedImageSource.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
       if (match) {
         inlineImage = {
           mimeType: match[1],
@@ -1673,6 +1955,46 @@ Return valid JSON.
             required: ['x', 'y'],
           },
         },
+        radius: {
+          type: 'number',
+          description: 'Optional half-size radius in pixels (80-260, default 160) around (x, y) for zoom_inspect',
+        },
+        format: {
+          type: 'string',
+          enum: ['tsv', 'html', 'svg', 'text'],
+          description: 'Payload format for paste_data: "tsv" (spreadsheets/tables), "html" (formatted docs), "svg" (vector diagrams), "text" (plain)',
+        },
+        select_all: {
+          type: 'boolean',
+          description: 'For copy_read: true selects all before copying; false (default) copies current selection/cell',
+        },
+        steps: {
+          type: 'array',
+          description: 'Ordered list (max 40) of deterministic steps for run_macro',
+          items: {
+            type: 'object',
+            properties: {
+              op: { type: 'string', enum: ['click_at', 'double_click_at', 'drag', 'type', 'press_key', 'paste_data', 'wait_ms'] },
+              x: { type: 'number' },
+              y: { type: 'number' },
+              from_x: { type: 'number' },
+              from_y: { type: 'number' },
+              path: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: { x: { type: 'number' }, y: { type: 'number' } },
+                  required: ['x', 'y'],
+                },
+              },
+              value: { type: 'string' },
+              key: { type: 'string' },
+              format: { type: 'string', enum: ['tsv', 'html', 'svg', 'text'] },
+              ms: { type: 'number' },
+            },
+            required: ['op'],
+          },
+        },
         source: {
           type: 'string',
           description: 'Start element ID (e.g. "el-5") for drag_and_drop (optional when using from_x/from_y or path)',
@@ -1684,7 +2006,7 @@ Return valid JSON.
         value: {
           type: 'string',
           description:
-            'Text to input for type (supports "\\t" to Tab to next cell/column and "\\n" for Enter/next row), or option label/value to pick for select_option',
+            'Text/payload for type or paste_data (TSV/HTML/SVG/text; "\\t" tabs to next cell, "\\n" jumps to next row), or option label/value for select_option',
         },
         url: { type: 'string' },
         direction: { type: 'string' },
@@ -1715,18 +2037,18 @@ Return valid JSON.
         thought: {
           type: 'string',
           description: nativeReasoningActive
-            ? 'Optional ultra-brief check (leave empty "" when using native reasoning/thinking tokens to avoid duplicate thinking)'
-            : 'Concise 1-2 sentence step-by-step reasoning BEFORE deciding action: 1) Screen observation, 2) Why this action was chosen',
+            ? 'Optional ultra-brief check (leave empty "" or <= 150 chars when native reasoning is enabled to avoid duplicate thinking)'
+            : 'STRICTLY MAX 1-2 short sentences (<= 250 chars) BEFORE deciding action — NEVER repeat sentences or loop',
         },
         visual_summary: {
           type: 'string',
           description: 'Concise 1-2 sentence digest of the current page state from AXT/text (and screenshot if attached) to preserve in history',
         },
+        action: actionSchema,
         agent_text: {
           type: 'string',
           description: 'Direct message to the user explaining what you did, found, or what happens next',
         },
-        action: actionSchema,
         should_call_myself: {
           type: 'boolean',
           description:
@@ -1750,28 +2072,20 @@ Return valid JSON.
         },
         agent_memory: {
           type: 'object',
-          description: `Your durable cross-turn/cross-tab RAM (~1,000 tokens = ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars; history drops turns older than 10). Omit to keep unchanged; return full object to STORE, MODIFY, or DELETE. Limits: max ${AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES} failed_routes (PROTECTED), ${AGENT_MEMORY_LIMITS.MAX_CANDIDATES} candidates, ${AGENT_MEMORY_LIMITS.MAX_FACTS} facts, ${AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES} working_notes.`,
+          description: `Your general-purpose durable cross-turn/cross-tab RAM (max ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars; history drops turns older than 10). Store anything useful for any task — omit to keep unchanged, or return updated object to STORE, MODIFY, or DELETE.`,
           properties: {
-            failed_routes: {
-              type: 'array',
-              description: `Up to ${AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES} failed/blocked domains or routes to NEVER revisit (protected first during trimming).`,
-              items: {
-                type: 'object',
-                properties: {
-                  route: { type: 'string' },
-                  reason: { type: 'string' },
-                },
-                required: ['route', 'reason'],
-              },
+            scratchpad: {
+              type: 'string',
+              description: `Up to ${AGENT_MEMORY_LIMITS.MAX_SCRATCHPAD_CHARS} chars of freeform unstructured text for anything (drafts, research summaries, multi-line tables/TSV/HTML, workspace coordinates, checklists, calculations).`,
             },
             working_notes: {
               type: 'array',
-              description: `Up to ${AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES} short notes: active sub-goals and remaining items. Delete completed notes.`,
+              description: `Up to ${AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES} freeform short notes, reminders, drafts, coordinates, or remaining steps.`,
               items: { type: 'string' },
             },
             facts: {
               type: 'array',
-              description: `Up to ${AGENT_MEMORY_LIMITS.MAX_FACTS} durable key-value facts (user constraints, delivery location, cart/progress, verified specs/URLs). Update same key in place or delete obsolete facts.`,
+              description: `Up to ${AGENT_MEMORY_LIMITS.MAX_FACTS} durable key-value entries for any extracted data, metrics, constraints, URLs, form values, or workspace state.`,
               items: {
                 type: 'object',
                 properties: {
@@ -1783,7 +2097,7 @@ Return valid JSON.
             },
             candidates: {
               type: 'array',
-              description: `Up to ${AGENT_MEMORY_LIMITS.MAX_CANDIDATES} compared options/products/prices/sources. Modify details or delete rejected candidates.`,
+              description: `Up to ${AGENT_MEMORY_LIMITS.MAX_CANDIDATES} compared options, sources, entities, items, or resources.`,
               items: {
                 type: 'object',
                 properties: {
@@ -1793,6 +2107,18 @@ Return valid JSON.
                   details: { type: 'string' },
                 },
                 required: ['name'],
+              },
+            },
+            failed_routes: {
+              type: 'array',
+              description: `Up to ${AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES} failed/blocked domains or routes to NEVER revisit (protected first during trimming).`,
+              items: {
+                type: 'object',
+                properties: {
+                  route: { type: 'string' },
+                  reason: { type: 'string' },
+                },
+                required: ['route', 'reason'],
               },
             },
           },
@@ -1885,10 +2211,15 @@ Return valid JSON.
         'click_at',
         'right_click',
         'hover',
+        'hover_at',
         'type',
         'select_option',
         'press_key',
         'drag_and_drop',
+        'paste_data',
+        'copy_read',
+        'zoom_inspect',
+        'run_macro',
         'scroll',
         'scroll_to_text',
         'go_back',
@@ -2023,8 +2354,9 @@ Return valid JSON.
 
     const rawActionTypeFinal = String(decision.action?.type || '').toLowerCase();
     const isRequestScreenshotAction = rawActionTypeFinal === 'request_screenshot' && visionAvailable;
+    const isZoomDisabledAction = rawActionTypeFinal === 'zoom_inspect' && !visionAvailable;
 
-    if (rawActionTypeFinal === 'request_screenshot' && !visionAvailable) {
+    if ((rawActionTypeFinal === 'request_screenshot' || rawActionTypeFinal === 'zoom_inspect') && !visionAvailable) {
       decision.action = {
         type: 'wait',
         summary: 'Vision disabled; continuing with DOM/AXT',
@@ -2037,6 +2369,8 @@ Return valid JSON.
       if (decision.task) {
         decision.task.status = 'processing';
         decision.task.include_screenshot_next = false;
+        decision.task.pending_zoom_image = undefined;
+        decision.task.pending_zoom_label = undefined;
       }
     } else if (isRequestScreenshotAction) {
       decision.task_status = 'processing';
@@ -2052,12 +2386,16 @@ Return valid JSON.
       if (decision.task) {
         decision.task.status = 'processing';
         decision.task.include_screenshot_next = !hasScreenshot;
+        decision.task.pending_zoom_image = undefined;
+        decision.task.pending_zoom_label = undefined;
       }
     } else if (decision.task) {
       decision.task.include_screenshot_next = false;
+      decision.task.pending_zoom_image = undefined;
+      decision.task.pending_zoom_label = undefined;
     }
 
-    const actionTypeFinal = String(decision.action?.type || '').toLowerCase();
+    const actionTypeFinal = isZoomDisabledAction ? 'wait' : String(decision.action?.type || '').toLowerCase();
 
     const tBeforeExec = Date.now();
     const execOutcome =
@@ -2119,15 +2457,20 @@ Return valid JSON.
         actionTypeFinal === 'wait' &&
         !execOutcome.failed &&
         Boolean(execOutcome.executionResult?.changed);
+      const canvasOrActionChanged =
+        Boolean(execOutcome.executionResult?.changed || execOutcome.executionResult?.tooltipAppeared) ||
+        (actionTypeFinal === 'zoom_inspect' && Boolean(execOutcome.executionResult?.zoomImageBase64)) ||
+        (actionTypeFinal === 'copy_read' && Boolean(execOutcome.executionResult?.success));
       const dragSucceededWithEffect =
         actionTypeFinal === 'drag_and_drop' &&
         !execOutcome.failed &&
-        Boolean(execOutcome.executionResult?.changed || execOutcome.executionResult?.isCanvasStroke);
+        Boolean(execOutcome.executionResult?.changed);
       const domUnchangedBrain =
         !urlMovedOrTabChanged &&
         !meaningfulScrollProgress &&
         !scrollToTextSucceeded &&
         !dragSucceededWithEffect &&
+        !canvasOrActionChanged &&
         postTreeBrain === preTreeBrain;
       const prevAttemptedBrain: string[] = Array.isArray(active_task?.attempted_action_keys)
         ? active_task.attempted_action_keys
@@ -2144,27 +2487,37 @@ Return valid JSON.
           ? `click_visual:${String(decision.action.text || decision.action.target).toLowerCase().trim().slice(0, 40)}`
           : decision.action?.type === 'click_at' && typeof decision.action?.x === 'number' && typeof decision.action?.y === 'number'
             ? `click_at:${Math.round(decision.action.x)},${Math.round(decision.action.y)}`
-            : decision.action?.type === 'double_click'
-              ? `double_click:${decision.action.target || (typeof decision.action.x === 'number' && typeof decision.action.y === 'number' ? `${Math.round(decision.action.x)},${Math.round(decision.action.y)}` : 'unknown')}${semanticTargetSuffix}`
-              : decision.action?.type === 'type' && !decision.action?.target
-                ? `type:focused:${String(decision.action.value || '').slice(0, 24)}`
-                : decision.action?.type === 'drag_and_drop'
-              ? `drag_and_drop:${decision.action.source || (typeof decision.action.from_x === 'number' && typeof decision.action.from_y === 'number' ? `${Math.round(decision.action.from_x)},${Math.round(decision.action.from_y)}` : 'path')}:${decision.action.target || (typeof decision.action.x === 'number' && typeof decision.action.y === 'number' ? `${Math.round(decision.action.x)},${Math.round(decision.action.y)}` : `pts${Array.isArray(decision.action.path) ? decision.action.path.length : 0}`)}`
-              : decision.action?.type === 'scroll'
-                ? `scroll:${decision.action.direction || 'down'}:${typeof decision.action.x === 'number' && typeof decision.action.y === 'number' ? `${Math.round(decision.action.x)},${Math.round(decision.action.y)}` : 'auto'}`
-                : decision.action?.type === 'scroll_to_text' && (decision.action?.text || decision.action?.value || decision.action?.target)
-                  ? `scroll_to_text:${String(decision.action.text || decision.action.value || decision.action.target).toLowerCase().trim().slice(0, 35)}`
-                  : decision.action?.type === 'select_option' && decision.action?.target
-                    ? `select_option:${decision.action.target}:${String(decision.action.value || decision.action.text || '').toLowerCase().trim().slice(0, 30)}`
-                    : decision.action?.type === 'wait'
-                      ? 'wait'
-                      : decision.action?.type === 'switch_tab' || decision.action?.type === 'close_tab'
-                        ? `${decision.action.type}:${String(decision.action.tab_id || decision.action.target || 'missing_tab_id')}`
-                        : decision.action?.type === 'type' && decision.action?.target
-                          ? `type:${decision.action.target}${semanticTargetSuffix}:${String(decision.action.value || '').slice(0, 24)}`
-                          : decision.action?.type && decision.action?.target
-                            ? `${decision.action.type}:${decision.action.target}${semanticTargetSuffix}`
-                            : undefined;
+            : decision.action?.type === 'hover_at' && typeof decision.action?.x === 'number' && typeof decision.action?.y === 'number'
+              ? `hover_at:${Math.round(decision.action.x)},${Math.round(decision.action.y)}`
+              : decision.action?.type === 'zoom_inspect' && typeof decision.action?.x === 'number' && typeof decision.action?.y === 'number'
+                ? `zoom_inspect:${Math.round(decision.action.x)},${Math.round(decision.action.y)}`
+                : decision.action?.type === 'paste_data'
+                  ? `paste_data:${decision.action.format || 'text'}:${String(decision.action.value || decision.action.text || '').slice(0, 28)}`
+                  : decision.action?.type === 'copy_read'
+                    ? `copy_read:${decision.action.select_all ? 'all' : 'sel'}:${decision.action.target || 'focused'}`
+                    : decision.action?.type === 'run_macro'
+                      ? `run_macro:${Array.isArray(decision.action.steps) ? decision.action.steps.length : 0}:${JSON.stringify((decision.action.steps || []).slice(0, 2)).slice(0, 36)}`
+                      : decision.action?.type === 'double_click'
+                        ? `double_click:${decision.action.target || (typeof decision.action.x === 'number' && typeof decision.action.y === 'number' ? `${Math.round(decision.action.x)},${Math.round(decision.action.y)}` : 'unknown')}${semanticTargetSuffix}`
+                        : decision.action?.type === 'type' && !decision.action?.target
+                          ? `type:focused:${String(decision.action.value || '').slice(0, 24)}`
+                          : decision.action?.type === 'drag_and_drop'
+                            ? `drag_and_drop:${decision.action.source || (typeof decision.action.from_x === 'number' && typeof decision.action.from_y === 'number' ? `${Math.round(decision.action.from_x)},${Math.round(decision.action.from_y)}` : 'path')}:${decision.action.target || (typeof decision.action.x === 'number' && typeof decision.action.y === 'number' ? `${Math.round(decision.action.x)},${Math.round(decision.action.y)}` : `pts${Array.isArray(decision.action.path) ? decision.action.path.length : 0}`)}`
+                            : decision.action?.type === 'scroll'
+                              ? `scroll:${decision.action.direction || 'down'}:${typeof decision.action.x === 'number' && typeof decision.action.y === 'number' ? `${Math.round(decision.action.x)},${Math.round(decision.action.y)}` : 'auto'}`
+                              : decision.action?.type === 'scroll_to_text' && (decision.action?.text || decision.action?.value || decision.action?.target)
+                                ? `scroll_to_text:${String(decision.action.text || decision.action.value || decision.action.target).toLowerCase().trim().slice(0, 35)}`
+                                : decision.action?.type === 'select_option' && decision.action?.target
+                                  ? `select_option:${decision.action.target}:${String(decision.action.value || decision.action.text || '').toLowerCase().trim().slice(0, 30)}`
+                                  : decision.action?.type === 'wait'
+                                    ? 'wait'
+                                    : decision.action?.type === 'switch_tab' || decision.action?.type === 'close_tab'
+                                      ? `${decision.action.type}:${String(decision.action.tab_id || decision.action.target || 'missing_tab_id')}`
+                                      : decision.action?.type === 'type' && decision.action?.target
+                                        ? `type:${decision.action.target}${semanticTargetSuffix}:${String(decision.action.value || '').slice(0, 24)}`
+                                        : decision.action?.type && decision.action?.target
+                                          ? `${decision.action.type}:${decision.action.target}${semanticTargetSuffix}`
+                                          : undefined;
       const repeatedSameStagnantAction =
         domUnchangedBrain && Boolean(brainActionKey && active_task?.last_action_key === brainActionKey);
       const repeatedSameNonScrollAction =
@@ -2272,6 +2625,23 @@ Return valid JSON.
           (actionTypeFinal !== 'wait' && actionTypeFinal !== 'scroll' && actionTypeFinal !== 'scroll_to_text' && !execOutcome.failed && !domUnchangedBrain));
       const nextStagnantCount = madeMeaningfulProgress ? 0 : prevStagnantCount + 1;
 
+      const isSingleGridType =
+        uiProfile?.mode === 'GRID_SPREADSHEET' &&
+        actionTypeFinal === 'type' &&
+        !String(decision.action?.value || '').includes('\t') &&
+        !String(decision.action?.value || '').includes('\n') &&
+        (!uiProfile.anchors.nameBoxEl || decision.action?.target !== uiProfile.anchors.nameBoxEl);
+      decision.task.consecutive_grid_single_types = isSingleGridType ? prevSingleGridTypes + 1 : 0;
+      decision.task.consecutive_copy_reads = actionTypeFinal === 'copy_read' ? prevCopyReads + 1 : 0;
+
+      if (actionTypeFinal === 'zoom_inspect' && execOutcome.executionResult?.zoomImageBase64 && visionAvailable) {
+        decision.task.pending_zoom_image = execOutcome.executionResult.zoomImageBase64;
+        decision.task.pending_zoom_label = execOutcome.executionResult.message;
+      }
+      if (actionTypeFinal === 'hover_at' && execOutcome.executionResult?.tooltipAppeared && visionAvailable) {
+        decision.task.include_screenshot_next = true;
+      }
+
       decision.task.stagnant_count = nextStagnantCount;
       decision.task.consecutive_scrolls = nextConsecutiveScrolls;
       decision.task.last_action_failed = actionHadEffectiveFailure;
@@ -2322,7 +2692,7 @@ Return valid JSON.
         routeReason: llmResult.routeReason,
         hasScreenshot,
         screenshotReason,
-        screenshotPreview: hasScreenshot ? (currentLiveState?.screenshotBase64 || null) : null,
+        screenshotPreview: hasScreenshot ? (attachedImageSource || currentLiveState?.screenshotBase64 || null) : null,
         userPrompt: user_prompt || '(None - autonomous step)',
         myself,
         activeTask: decision.task || active_task,
@@ -2383,6 +2753,8 @@ Return valid JSON.
       return res.end();
     }
     return res.status(500).json(errorPayload);
+  } finally {
+    endAgentTask();
   }
 });
 
@@ -2394,11 +2766,102 @@ async function startServer() {
     });
   } else {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
+
+  const screencastWss = new WebSocketServer({ noServer: true });
+
+  screencastWss.on('connection', (ws) => {
+    let wsSending = false;
+    let pendingFrameBuf: Buffer | null = null;
+    let pumpTimer: NodeJS.Timeout | null = null;
+
+    const pumpWsFrame = () => {
+      if (wsSending || !pendingFrameBuf || ws.readyState !== WebSocket.OPEN) return;
+      if (ws.bufferedAmount > 0) {
+        if (!pumpTimer) {
+          pumpTimer = setTimeout(() => {
+            pumpTimer = null;
+            pumpWsFrame();
+          }, 8);
+        }
+        return;
+      }
+      const buf = pendingFrameBuf;
+      pendingFrameBuf = null;
+      wsSending = true;
+      ws.send(buf, { binary: true }, () => {
+        wsSending = false;
+        if (pendingFrameBuf && ws.readyState === WebSocket.OPEN) {
+          setImmediate(pumpWsFrame);
+        }
+      });
+    };
+
+    const unsubscribe = chromiumManager.subscribeScreencast(
+      (frameBuf) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        // Keep at most 1 frame in flight so the client never falls behind on queued frames
+        pendingFrameBuf = frameBuf;
+        pumpWsFrame();
+      },
+      (meta) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(JSON.stringify({ type: 'meta', ...meta }), () => {});
+      }
+    );
+
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      try {
+        const msg = JSON.parse(raw.toString());
+        if (!msg || typeof msg.type !== 'string') return;
+        if (msg.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'pong' }), () => {});
+          }
+          return;
+        }
+        markActivity();
+        void chromiumManager.dispatchManualInput(msg);
+      } catch {}
+    });
+
+    const cleanup = () => {
+      if (pumpTimer) {
+        clearTimeout(pumpTimer);
+        pumpTimer = null;
+      }
+      pendingFrameBuf = null;
+      unsubscribe();
+    };
+
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      if (reqUrl.pathname === '/ws/screencast') {
+        const wsAuth = verifyCoreWsUpgrade(req);
+        if (!wsAuth.ok) {
+          socket.write(`HTTP/1.1 ${wsAuth.reason || '401 Unauthorized'}\r\nConnection: close\r\n\r\n`);
+          socket.destroy();
+          return;
+        }
+        screencastWss.handleUpgrade(req, socket, head, (ws) => {
+          screencastWss.emit('connection', ws, req);
+        });
+      }
+    } catch {}
+  });
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
