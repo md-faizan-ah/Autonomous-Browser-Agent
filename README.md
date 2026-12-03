@@ -42,7 +42,7 @@ https://github.com/user-attachments/assets/3e1eabc1-20f7-4df3-9ecc-c47ffed3f63a
 
 | File | Responsibility |
 | --- | --- |
-| `server.ts` | Express API, `/api/agent/step` SSE loop, prompt construction, loop/stagnation guards, proxy/LLM/extension routes |
+| `server.ts` & `server/` | Slim composition root wiring modular route handlers (`routes/`), WebSocket screencast (`ws/`), and the `/api/agent/step` loop, durable memory, action executor, prompt builder, and stagnation guards (`agent/`) |
 | `chromiumManager.ts` | Stealth Patchright Chromium engine, dual-epoch DOM caching, viewport-pruned AXT extraction, nested scroll/input/drag execution |
 | `actionVerification.ts` | Post-action verification receipts (`CONFIRMED_UPDATE`, `POPUP_OPENED_UNCONFIRMED`, `REVERTED_OR_UNCHANGED`, etc.) & URL provenance checks |
 | `llmProvider.ts` | Unified OpenAI-compatible client, SSE streaming, reasoning-format handling, VLM fallback routing, adaptive JSON retries |
