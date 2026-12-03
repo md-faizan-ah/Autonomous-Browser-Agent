@@ -9,112 +9,15 @@ Supports two execution targets in one workspace:
 
 ---
 
-## Model & Inference Support
+## Demos
 
-The agent connects to **any OpenAI-compatible chat completions endpoint** via `llmProvider.ts` (including vLLM, SGLang, OpenRouter, Groq, Fireworks, Ollama, or Gemini's OpenAI-compatible endpoint).
+### Demo 1
 
-- **Primary Brain Model**: Handles planning, DOM element selection, memory updates, and tool execution with SSE token streaming and adaptive JSON recovery retries.
-- **Optional VLM Fallback**: If your primary LLM is text-only (`supportsVision: false`), screenshot turns (`request_screenshot`, coordinate/visual fallbacks, canvas checks, or error recovery) automatically route to a separate vision model (`VISION_LLM_*` or configured in the **Model** UI).
-- **Live Configuration**: Configure base URL, model ID, reasoning mode (`off` / `low` / `on` across `auto` / `openai` / `openrouter` / `vllm` formats), vision fallback, temperature, max tokens, and timeouts directly from the top-bar **Model** modal (persisted to `.llm-config.json`, while API keys stay strictly in server environment variables).
+https://github.com/user-attachments/assets/7f7606ff-05b4-49c2-be8f-6b5e7e3adc19
 
----
+### Demo 2
 
-## Quick Start
-
-### Option A: Docker (Recommended)
-
-Runs Node 22 + Patchright Chromium + Linux browser libraries with a persistent `.chrome-profile` volume:
-
-```bash
-cp .env.example .env
-# Set your endpoint/API key env vars in .env
-docker compose up --build
-```
-
-Open `http://localhost:3000`.
-
-### Option A2: E2B Sandbox Template
-
-Uses `e2b.Dockerfile` (identical to `Dockerfile` but without `CMD`, so E2B does not freeze `server.ts` at build time before per-user `envs` exist):
-
-```bash
-e2b template create agent --dockerfile e2b.Dockerfile --cpu-count 2 --memory-mb 4096
-```
-
-When creating a new user sandbox in your backend, start the server **once** with `background: true` and `timeoutMs: 0` (so E2B's 60s default command timeout doesn't kill it), then poll `GET /api/health`:
-```ts
-const sandbox = await Sandbox.create('agent', { envs });
-await sandbox.commands.run('cd /app && npm run start > /tmp/core.log 2>&1', {
-  background: true,
-  timeoutMs: 0,
-  envs,
-});
-```
-
-Mount a persistent volume at `/app/.chrome-profile` when preserving browser logins across template upgrades.
-
-### Option B: Local Node.js
-
-Requires **Node.js 20+** and **npm**:
-
-```bash
-npm install
-# On Linux, if Chromium system libs are missing:
-npx patchright install-deps chromium
-```
-
-Configure environment variables in `.env`:
-
-```env
-CUSTOM_LLM_BASE_URL="https://openrouter.ai/api/v1"
-CUSTOM_LLM_MODEL="your-model-id"
-CUSTOM_LLM_API_KEY="your-api-key"
-CUSTOM_LLM_SUPPORTS_VISION="false"
-
-# Optional separate VLM for screenshot turns when primary model is text-only
-VISION_LLM_ENABLED="true"
-VISION_LLM_BASE_URL="https://openrouter.ai/api/v1"
-VISION_LLM_MODEL="your-vision-model-id"
-VISION_LLM_API_KEY="your-vision-api-key"
-
-# Fallback if using Google's OpenAI-compatible endpoint directly
-GEMINI_API_KEY="your-gemini-api-key"
-```
-
-Start the server (Express API + Vite frontend on port `3000`):
-
-```bash
-npm run dev
-```
-
-Or build and run in production mode:
-
-```bash
-npm run build
-npm run start
-```
-
----
-
-## Optional: Residential Proxy & Local Firefox
-
-### Proxy Tunneling (`gost` + Pinggy / `bore`)
-Use the **Proxy** modal in the top bar (`/api/proxy/*`) to route Chromium through a residential IP:
-
-1. Start an authenticated HTTP proxy locally (`http://`, as Chromium does not support user/pass auth on `socks5://`):
-   ```bash
-   gost -L "http://myuser:mypass@127.0.0.1:8080"
-   ```
-2. Expose it over SSH port `443`:
-   ```bash
-   ssh -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 0:127.0.0.1:8080 tcp@a.pinggy.io
-   ```
-3. Paste the `http://...` host/port + credentials into **Proxy**, enable it, and click **Check IP**. Chromium automatically syncs its browser timezone to the active egress IP.
-
-### Local Firefox Extension
-1. Click **Extension** in the top bar and download `firefox-agent-bridge.zip` (pre-configured with your active server origin).
-2. Open `about:debugging#/runtime/this-firefox` in Firefox, click **Load Temporary Add-on...**, and select the `.zip` (or extracted `manifest.json`).
-3. Open the extension sidebar and switch the target toggle to **Local Firefox**.
+https://github.com/user-attachments/assets/357a9bbb-4fb0-477e-b77e-ebdb370a7362
 
 ---
 
@@ -181,3 +84,118 @@ At every state capture, `chromiumManager.ts` classifies the active page strictly
 | `SPATIAL_CANVAS_WORKSPACE` | Figma, Excalidraw, Miro, tldraw, Canva, Photopea | Large interactive `<canvas>` + drawing/shape toolbars, crosshair/grab cursors, or zoom `%` controls | Auto-vision grounding, toolbar-first `[el-X]` selection, multi-step `run_macro`, `paste_data(format="svg")`, continuous `drag_and_drop` stroke paths, and 2x `zoom_inspect` for dense handles |
 | `DATA_VIZ_CANVAS` | Grafana, Looker, Tableau, Power BI, financial charts | Large `<canvas>` or `<svg>` charts/maps alongside BI filters (`Date range`, `Granularity`, `Slicer`) | Auto-vision grounding, DOM filter control first, non-destructive `hover_at(x, y)` tooltip probing, and `zoom_inspect(x, y)` for dense legends/axes |
 
+---
+
+## Model & Inference Support
+
+The agent connects to **any OpenAI-compatible chat completions endpoint** via `llmProvider.ts` (including vLLM, SGLang, OpenRouter, Groq, Fireworks, Ollama, or Gemini's OpenAI-compatible endpoint).
+
+- **Primary Brain Model**: Handles planning, DOM element selection, memory updates, and tool execution with SSE token streaming and adaptive JSON recovery retries.
+- **Optional VLM Fallback**: If your primary LLM is text-only (`supportsVision: false`), screenshot turns (`request_screenshot`, coordinate/visual fallbacks, canvas checks, or error recovery) automatically route to a separate vision model (`VISION_LLM_*` or configured in the **Model** UI).
+- **Live Configuration**: Configure base URL, model ID, reasoning mode (`off` / `low` / `medium` / `high` across `auto` / `openai` / `openrouter` / `vllm` formats), vision fallback, temperature, max tokens, and timeouts directly from the top-bar **Model** modal (persisted to `.llm-config.json`, while API keys stay strictly in server environment variables).
+
+---
+
+## Quick Start
+
+### Option A: Docker (Recommended)
+
+Runs Node 22 + Patchright Chromium + Linux browser libraries with a persistent `.chrome-profile` volume:
+
+```bash
+cp .env.example .env
+# Set your endpoint/API key env vars in .env
+docker compose up --build
+```
+
+Open `http://localhost:3000`.
+
+### Option B: Local Node.js
+
+Requires **Node.js 20+** and **npm**:
+
+```bash
+npm install
+# On Linux, if Chromium system libs are missing:
+npx patchright install-deps chromium
+```
+
+Configure environment variables in `.env`:
+
+```env
+CUSTOM_LLM_BASE_URL="https://openrouter.ai/api/v1"
+CUSTOM_LLM_MODEL="your-model-id"
+CUSTOM_LLM_API_KEY="your-api-key"
+CUSTOM_LLM_SUPPORTS_VISION="false"
+
+# Optional separate VLM for screenshot turns when primary model is text-only
+VISION_LLM_ENABLED="true"
+VISION_LLM_BASE_URL="https://openrouter.ai/api/v1"
+VISION_LLM_MODEL="your-vision-model-id"
+VISION_LLM_API_KEY="your-vision-api-key"
+
+# Fallback if using Google's OpenAI-compatible endpoint directly
+GEMINI_API_KEY="your-gemini-api-key"
+```
+
+Start the server (Express API + Vite frontend on port `3000`):
+
+```bash
+npm run dev
+```
+
+Or build and run in production mode:
+
+```bash
+npm run build
+npm run start
+```
+
+### Verification & Tests
+
+```bash
+npm run lint && npm test && npm run build
+```
+
+---
+
+## Deployment & Optional Extensions
+
+### E2B Sandbox Template
+
+Uses `e2b.Dockerfile` (identical to `Dockerfile` but without `CMD`, so E2B does not freeze `server.ts` at build time before per-sandbox `envs` exist):
+
+```bash
+e2b template create agent --dockerfile e2b.Dockerfile --cpu-count 2 --memory-mb 4096
+```
+
+Start the server once on sandbox creation with `background: true` and `timeoutMs: 0`, then poll `GET /api/health`:
+
+```ts
+const sandbox = await Sandbox.create('agent', { envs });
+await sandbox.commands.run('cd /app && npm run start > /tmp/core.log 2>&1', {
+  background: true,
+  timeoutMs: 0,
+  envs,
+});
+```
+
+Mount a persistent volume at `/app/.chrome-profile` when preserving browser logins across template upgrades.
+
+### Residential Proxy Tunneling (`gost` + Pinggy / `bore`)
+Use the **Proxy** modal in the top bar (`/api/proxy/*`) to route Chromium through a residential IP:
+
+1. Start an authenticated HTTP proxy locally (`http://`, as Chromium does not support user/pass auth on `socks5://`):
+   ```bash
+   gost -L "http://myuser:mypass@127.0.0.1:8080"
+   ```
+2. Expose it over SSH port `443`:
+   ```bash
+   ssh -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 0:127.0.0.1:8080 tcp@a.pinggy.io
+   ```
+3. Paste the `http://...` host/port + credentials into **Proxy**, enable it, and click **Check IP**. Chromium automatically syncs its browser timezone to the active egress IP.
+
+### Local Firefox Extension
+1. Click **Extension** in the top bar and download `firefox-agent-bridge.zip` (pre-configured with your active server origin).
+2. Open `about:debugging#/runtime/this-firefox` in Firefox, click **Load Temporary Add-on...**, and select the `.zip` (or extracted `manifest.json`).
+3. Open the extension sidebar and switch the target toggle to **Local Firefox**.
