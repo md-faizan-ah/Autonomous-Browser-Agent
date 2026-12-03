@@ -13,11 +13,11 @@ Supports two execution targets in one workspace:
 
 ### Demo 1
 
-https://github.com/user-attachments/assets/7f7606ff-05b4-49c2-be8f-6b5e7e3adc19
+https://github.com/user-attachments/assets/e56d537c-f459-4f44-9b69-a329fbd10dd2
 
 ### Demo 2
 
-https://github.com/user-attachments/assets/357a9bbb-4fb0-477e-b77e-ebdb370a7362
+https://github.com/user-attachments/assets/3e1eabc1-20f7-4df3-9ecc-c47ffed3f63a
 
 ---
 
