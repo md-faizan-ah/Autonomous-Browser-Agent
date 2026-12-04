@@ -43,9 +43,9 @@ https://github.com/user-attachments/assets/3e1eabc1-20f7-4df3-9ecc-c47ffed3f63a
 | File | Responsibility |
 | --- | --- |
 | `server.ts` & `server/` | Slim composition root wiring modular route handlers (`routes/`), WebSocket screencast (`ws/`), and the `/api/agent/step` loop, durable memory, action executor, prompt builder, and stagnation guards (`agent/`) |
-| `chromiumManager.ts` | Stealth Patchright Chromium engine, dual-epoch DOM caching, viewport-pruned AXT extraction, nested scroll/input/drag execution |
+| `chromiumManager.ts` & `chromium/` | `ChromiumManager` facade delegating lifecycle, stealth (`stealth.ts`), CDP helpers (`cdpHelpers.ts`), AXT/DOM extractors (`fastStateExtractor.ts`, `nativeAxExtractor.ts`), 6-mode classifier (`uiClassifier.ts`), live screencast (`screencast.ts`), manual input (`manualInput.ts`), navigation (`navigation.ts`), and action handlers (`actions/`) |
 | `actionVerification.ts` | Post-action verification receipts (`CONFIRMED_UPDATE`, `POPUP_OPENED_UNCONFIRMED`, `REVERTED_OR_UNCHANGED`, etc.) & URL provenance checks |
-| `llmProvider.ts` | Unified OpenAI-compatible client, SSE streaming, reasoning-format handling, VLM fallback routing, adaptive JSON retries |
+| `llmProvider.ts` & `llm/` | `LlmGateway` facade delegating to OpenAI-compatible HTTP/SSE transport (`openaiAdapter.ts`), JSON/think stream parser (`streamParser.ts`), retry/error parser (`jsonParser.ts`), config store (`configStore.ts`), and shared types (`types.ts`) |
 | `coreAuth.ts` & `coreActivity.ts` | Optional HMAC JWT access gate (`frame-ancestors` + `HttpOnly` cookie/Bearer auth) and freeze-aware activity tracking (`/api/activity`) |
 | `extensionManager.ts` & `firefox-extension/` | Long-polling command bridge and sidebar integration for desktop Firefox |
 | `src/` | Monochrome workspace UI with interactive viewport, chat controls, Model/Proxy/Extension modals, and Payload Inspector |

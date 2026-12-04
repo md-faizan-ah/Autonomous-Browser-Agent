@@ -35,6 +35,36 @@ import {
   normalizeAgentDecision,
   updateTaskProgressAndCaptureFailedRoutes,
 } from '../server/agent/decisionGuardrails.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  LlmDiagnosticError,
+  LlmGateway,
+  ThinkAndJsonStreamParser,
+  parseModelJsonResponse,
+} from '../llmProvider.ts';
+import {
+  buildEndpointUrls,
+  resolveReasoningParams,
+} from '../llm/openaiAdapter.ts';
+import {
+  applyPersistedConfigToSettings,
+  createDefaultCustomSettingsFromEnv,
+  savePersistedCustomSettings,
+} from '../llm/configStore.ts';
+import {
+  isNoisyAdFrameUrl,
+  normalizeKeyboardShortcut,
+  normalizeObservedUrl,
+  normalizeTargetId,
+  quadToBox,
+  recordObservedUrlToSet,
+} from '../chromium/runtimeUtils.ts';
+import { classifyUiProfile } from '../chromium/uiClassifier.ts';
+import { buildStealthInitScript, getStealthProfile } from '../chromium/stealth.ts';
+import { resolveUrlFromRef } from '../chromium/cdpHelpers.ts';
+import { coalesceManualEventIntoQueue, type ManualInputEvent } from '../chromium/manualInput.ts';
 
 test('URL provenance blocks unverified deep paths and dangerous schemes while allowing roots & observed URLs', () => {
   const jsBlocked = validateNavigationUrlProvenance('javascript:alert(1)', {});
@@ -295,5 +325,218 @@ test('Prompt builder and decision guardrails preserve vision schema rules and st
   });
   assert.equal(normalized.decision.task.stagnant_count, 2);
   assert.ok(normalized.decision.task.attempted_action_keys.includes('click:el-4:"Next"'));
+});
+
+test('LLM JSON parser strips think tags/fences and classifies truncated or invalid outputs', () => {
+  const parsed = parseModelJsonResponse(
+    '<think>checking button</think>\n```json\n{"thought":"ok","action":{"type":"click","target":"el-1","summary":"Click"}}\n```',
+    { requireActionObject: true }
+  );
+  assert.equal(parsed.action.type, 'click');
+  assert.equal(parsed.action.target, 'el-1');
+
+  assert.throws(
+    () => parseModelJsonResponse('<think>only reasoning</think>', { requireActionObject: true }),
+    (err: unknown) => err instanceof LlmDiagnosticError && err.category === 'INFERENCE_EMPTY_RESPONSE'
+  );
+
+  assert.throws(
+    () => parseModelJsonResponse('{"action":{"type":"click"', { finishReason: 'length' }),
+    (err: unknown) => err instanceof LlmDiagnosticError && err.category === 'INFERENCE_TRUNCATED_LENGTH'
+  );
+
+  assert.throws(
+    () => parseModelJsonResponse('{"thought":"missing action"}', { requireActionObject: true }),
+    (err: unknown) => err instanceof LlmDiagnosticError && err.category === 'INFERENCE_INVALID_JSON'
+  );
+});
+
+test('ThinkAndJsonStreamParser streams <think> tags, JSON thought, and decoded agent_text across partial chunks', () => {
+  const events: Array<{ kind: string; text: string }> = [];
+  const parser = new ThinkAndJsonStreamParser({
+    onDelta: (d) => events.push(d),
+    emitJsonThought: true,
+  });
+
+  parser.push('<thi');
+  parser.push('nk>plan step 1</thi');
+  parser.push('nk>{"thought":"ignored after think","agent_text":"Hello\\nWorld\\u0021","action":{"type":"wait"}}');
+  parser.flush();
+
+  const thinkingText = events.filter((e) => e.kind === 'thinking').map((e) => e.text).join('');
+  const agentText = events.filter((e) => e.kind === 'agent_text').map((e) => e.text).join('');
+  assert.equal(thinkingText, 'plan step 1');
+  assert.equal(agentText, 'Hello\nWorld!');
+});
+
+test('OpenAI adapter builds endpoint URLs, resolves reasoning formats, and isolates config persistence from secrets', () => {
+  assert.deepEqual(buildEndpointUrls('https://api.example.com'), [
+    'https://api.example.com/v1/chat/completions',
+    'https://api.example.com/chat/completions',
+  ]);
+  assert.deepEqual(buildEndpointUrls('https://openrouter.ai/api/v1'), [
+    'https://openrouter.ai/api/v1/chat/completions',
+  ]);
+  assert.throws(() => buildEndpointUrls('ftp://invalid.example.com'), LlmDiagnosticError);
+
+  const settings = createDefaultCustomSettingsFromEnv();
+  settings.supportsReasoning = true;
+  settings.reasoningMode = 'medium';
+  settings.reasoningParamFormat = 'auto';
+  assert.deepEqual(resolveReasoningParams(settings, 'https://openrouter.ai/api/v1/chat/completions'), {
+    reasoning: { effort: 'medium' },
+  });
+  assert.deepEqual(resolveReasoningParams(settings, 'http://127.0.0.1:8000/v1/chat/completions'), {
+    chat_template_kwargs: { enable_thinking: true },
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-cfg-test-'));
+  const tmpFile = path.join(tmpDir, 'cfg.json');
+  try {
+    settings.baseUrl = 'https://llm.example.com/v1';
+    settings.model = 'test-model';
+    settings.maxTokens = 4096;
+    savePersistedCustomSettings('custom', settings, tmpFile);
+    const reloaded = createDefaultCustomSettingsFromEnv();
+    applyPersistedConfigToSettings(reloaded, tmpFile);
+    assert.equal(reloaded.baseUrl, 'https://llm.example.com/v1');
+    assert.equal(reloaded.model, 'test-model');
+    assert.equal(reloaded.maxTokens, 4096);
+    const savedRaw = fs.readFileSync(tmpFile, 'utf8');
+    assert.ok(!savedRaw.toLowerCase().includes('apikey'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const gateway = new LlmGateway();
+  const pub = gateway.getPublicConfig();
+  assert.equal(pub.provider, 'custom');
+  assert.equal(typeof pub.hasCustomApiKey, 'boolean');
+});
+
+test('Chromium runtime helpers normalize IDs, shortcuts, quads, ad frame URLs, observed URLs, and link refs', () => {
+  assert.equal(normalizeTargetId(' [el-42] '), 'el-42');
+  assert.deepEqual(quadToBox([10, 20, 110, 20, 110, 70, 10, 70]), { x: 10, y: 20, width: 100, height: 50 });
+  assert.equal(quadToBox([10, 20]), null);
+
+  assert.equal(isNoisyAdFrameUrl('https://pagead2.googlesyndication.com/frame'), true);
+  assert.equal(isNoisyAdFrameUrl('about:blank'), true);
+  assert.equal(isNoisyAdFrameUrl('https://app.example.com/embed'), false);
+
+  assert.equal(normalizeObservedUrl('https://www.Example.COM/items/?q=1'), 'https://example.com/items?q=1');
+  assert.equal(normalizeObservedUrl('javascript:void(0)'), null);
+
+  const obs = new Set<string>();
+  recordObservedUrlToSet(obs, 'https://www.example.com/a/');
+  recordObservedUrlToSet(obs, 'https://example.com/b');
+  recordObservedUrlToSet(obs, 'https://example.com/a');
+  assert.deepEqual(Array.from(obs), ['https://example.com/b', 'https://example.com/a']);
+
+  assert.equal(normalizeKeyboardShortcut('ctrl+shift+k'), 'Control+Shift+K');
+  assert.equal(normalizeKeyboardShortcut('cmd+a'), 'Meta+a');
+  assert.equal(normalizeKeyboardShortcut('pgdn'), 'PageDown');
+  assert.equal(normalizeKeyboardShortcut('esc'), 'Escape');
+
+  const links = new Map<string, string>([
+    ['L1', 'https://example.com/one'],
+    ['#L2', 'https://example.com/two'],
+  ]);
+  assert.equal(resolveUrlFromRef(links, '[L1]'), 'https://example.com/one');
+  assert.equal(resolveUrlFromRef(links, 'L2'), 'https://example.com/two');
+  assert.equal(resolveUrlFromRef(links, 'el-99'), null);
+});
+
+test('Chromium UI classifier selects all 6 adaptive execution profiles accurately from DOM/canvas metrics', () => {
+  const vp = { width: 1280, height: 800 };
+
+  const std = classifyUiProfile({
+    signals: { canvasCount: 0, gridRoleCount: 0, blockEditorHints: 0 },
+    viewport: vp,
+    hasCanvas: false,
+    hasWorkspaceCanvas: false,
+    axTargetMap: new Map(),
+  });
+  assert.equal(std.mode, 'STANDARD_DOM');
+
+  const grid = classifyUiProfile({
+    signals: { gridRoleCount: 8, formulaNameHints: 2, canvasCount: 1, maxCanvasArea: 500000 },
+    viewport: vp,
+    hasCanvas: true,
+    hasWorkspaceCanvas: true,
+    axTargetMap: new Map([
+      ['el-1', { role: 'textbox', name: 'Name Box', value: 'A1', fallbackPoint: { x: 40, y: 120 } }],
+      ['el-2', { role: 'canvas', name: 'Sheet Canvas' }],
+    ]),
+  });
+  assert.equal(grid.mode, 'GRID_SPREADSHEET');
+  assert.equal(grid.anchors.nameBoxEl, 'el-1');
+  assert.equal(grid.anchors.mainCanvasEl, 'el-2');
+
+  const saas = classifyUiProfile({
+    signals: { blockEditorHints: 3, saasViewHints: 2, sidebarSplitDetected: true, portalOverlayHints: 1 },
+    viewport: vp,
+    hasCanvas: false,
+    hasWorkspaceCanvas: false,
+    axTargetMap: new Map(),
+    firstModalElId: 'el-9',
+    firstSidebarElId: 'el-3',
+  });
+  assert.equal(saas.mode, 'SAAS_WORKSPACE');
+  assert.ok(saas.capabilities.includes('BLOCK_EDITOR'));
+  assert.ok(saas.capabilities.includes('PORTAL_OVERLAY'));
+  assert.equal(saas.anchors.activeOverlayEl, 'el-9');
+  assert.equal(saas.anchors.sidebarEl, 'el-3');
+
+  const rich = classifyUiProfile({
+    signals: { richToolbarHints: 5, largestContentEditableArea: 42000 },
+    viewport: vp,
+    hasCanvas: false,
+    hasWorkspaceCanvas: false,
+    axTargetMap: new Map(),
+  });
+  assert.equal(rich.mode, 'RICH_TEXT_EDITOR');
+  assert.ok(rich.capabilities.includes('DOC_CLIPBOARD'));
+
+  const spatial = classifyUiProfile({
+    signals: { canvasCount: 1, maxCanvasArea: 680000, drawingToolHints: 4, canvasCursor: 'crosshair' },
+    viewport: vp,
+    hasCanvas: true,
+    hasWorkspaceCanvas: true,
+    axTargetMap: new Map([['el-1', { role: 'canvas', name: 'Canvas' }]]),
+  });
+  assert.equal(spatial.mode, 'SPATIAL_CANVAS_WORKSPACE');
+  assert.ok(spatial.capabilities.includes('SVG_CLIPBOARD'));
+
+  const dataviz = classifyUiProfile({
+    signals: { largeSvgChartCount: 2, filterControlHints: 2 },
+    viewport: vp,
+    hasCanvas: false,
+    hasWorkspaceCanvas: false,
+    axTargetMap: new Map(),
+  });
+  assert.equal(dataviz.mode, 'DATA_VIZ_CANVAS');
+  assert.equal(dataviz.confidence, 'high');
+});
+
+test('Chromium stealth profile and manual input coalescing behave deterministically', () => {
+  const stealth = getStealthProfile();
+  assert.equal(stealth.majorVersion, '136');
+  assert.ok(stealth.userAgent.includes('Chrome/136.0.0.0'));
+  const script = buildStealthInitScript();
+  assert.ok(script.includes('__stealthHardened'));
+  assert.ok(script.includes(stealth.webglVendor));
+
+  const queue: ManualInputEvent[] = [];
+  coalesceManualEventIntoQueue(queue, { type: 'mouse_move', x: 10, y: 20 });
+  coalesceManualEventIntoQueue(queue, { type: 'mouse_move', x: 50, y: 60 });
+  coalesceManualEventIntoQueue(queue, { type: 'wheel', x: 50, y: 60, deltaX: 0, deltaY: 120 });
+  coalesceManualEventIntoQueue(queue, { type: 'wheel', deltaX: 5, deltaY: 80 });
+  coalesceManualEventIntoQueue(queue, { type: 'insert_text', text: 'hel' });
+  coalesceManualEventIntoQueue(queue, { type: 'insert_text', text: 'lo' });
+
+  assert.equal(queue.length, 3);
+  assert.deepEqual(queue[0], { type: 'mouse_move', x: 50, y: 60 });
+  assert.deepEqual(queue[1], { type: 'wheel', x: 50, y: 60, deltaX: 5, deltaY: 200 });
+  assert.deepEqual(queue[2], { type: 'insert_text', text: 'hello' });
 });
 
